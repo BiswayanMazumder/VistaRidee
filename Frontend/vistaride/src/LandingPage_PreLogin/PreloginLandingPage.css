@@ -524,3 +524,165 @@
     .hero-actions { flex-direction: column; align-items: flex-start; gap: 20px; }
     .hero-right { display: none; }
 }
+.slidingdesignlandingpage {
+    position: relative;
+    width: 100%;
+    height: auto;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    margin-top: 100px;
+    margin-bottom: 70px;
+}
+
+.imgsectionlanding {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    width: 100%;
+}
+
+.imgsectionlanding img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+    object-fit: contain;
+}
+.rr {
+    box-sizing: border-box;
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 64px clamp(24px, 12vw, 231px) 72px; /* same side padding as .hero and .explore */
+    background: #000;
+    color: #fff;
+}
+
+.rr-inner {
+    width: 100%;
+    margin: 0;
+}
+
+.rr-title {
+    margin: 0 0 48px;
+    font-size: clamp(32px, 4vw, 44px);
+    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+}
+
+/* window that hides off-screen cards */
+.rr-viewport {
+    overflow: hidden;
+    outline-offset: 6px;
+}
+.rr-viewport:focus-visible {
+    outline: 2px solid #fff;
+}
+
+/* the sliding strip */
+.rr-track {
+    display: flex;
+    flex-wrap: nowrap;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    transition: transform 0.55s cubic-bezier(0.65, 0, 0.35, 1);
+    will-change: transform;
+}
+
+.rr-card {
+    flex: 0 0 33.3333%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding-right: 32px;
+}
+
+/* the image already contains the icon tile, so show it as-is */
+.rr-img {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 443 / 249;
+    background: none;
+    border: 0;
+    border-radius: 0;
+}
+
+.rr-card-title {
+    margin: 24px 0 12px;
+    font-size: 20px;
+    line-height: 28px;
+    font-weight: 600;
+}
+
+.rr-card-text {
+    margin: 0;
+    max-width: 380px;
+    font-size: 18px;
+    line-height: 30px;
+}
+
+/* counter + arrows */
+.rr-controls {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 16px;
+    margin-top: 40px;
+}
+
+.rr-count {
+    margin-right: 8px;
+    font-size: 16px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.rr-btn {
+    width: 64px;
+    height: 64px;
+    display: grid;
+    place-items: center;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    color: #000;
+    cursor: pointer;
+    transition: background 0.2s ease, transform 0.15s ease;
+}
+.rr-btn:hover:not(:disabled) {
+    background: #e2e2e2;
+}
+.rr-btn:active:not(:disabled) {
+    transform: scale(0.94);
+}
+.rr-btn:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 3px;
+}
+.rr-btn:disabled {
+    background: #eee;
+    color: #9a9a9a;
+    cursor: default;
+}
+
+/* tablet: 2 cards per view */
+@media (max-width: 960px) {
+    .rr-card { padding-right: 24px; }
+}
+
+/* mobile: 1 card per view */
+@media (max-width: 640px) {
+    .rr { padding: 48px 24px 56px; }
+    .rr-title { margin-bottom: 32px; }
+    .rr-card { padding-right: 0; }
+    .rr-card-text { max-width: none; }
+    .rr-btn { width: 52px; height: 52px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .rr-track { transition: none; }
+}
+@media (max-width: 1024px) {
+    .rr { padding: 56px 24px 64px; }
+}

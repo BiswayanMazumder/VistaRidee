@@ -1,0 +1,31 @@
+[33mcommit 50d70685b0ca23af1c1ad16dae18d7ff82533b8f[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m)[m
+Author: BiswayanMazumder <biswayanmazumder27@gmail.com>
+Date:   Thu Dec 10 15:25:13 2026 +0530
+
+    Add complete VistaRide project
+
+ Backend/app.py                                     |   416 [32m+[m
+ Backend/requirements.txt                           |     3 [32m+[m
+ Frontend/vistaride/.gitignore                      |    23 [32m+[m
+ Frontend/vistaride/README.md                       |    70 [32m+[m
+ Frontend/vistaride/package-lock.json               | 17453 [32m+++++++++++++++++++[m
+ Frontend/vistaride/package.json                    |    42 [32m+[m
+ Frontend/vistaride/public/favicon.ico              |   Bin [31m0[m -> [32m199479[m bytes
+ Frontend/vistaride/public/index.html               |    24 [32m+[m
+ Frontend/vistaride/public/logo192.png              |   Bin [31m0[m -> [32m5347[m bytes
+ Frontend/vistaride/public/logo512.png              |   Bin [31m0[m -> [32m9664[m bytes
+ Frontend/vistaride/public/manifest.json            |    25 [32m+[m
+ Frontend/vistaride/public/robots.txt               |     3 [32m+[m
+ Frontend/vistaride/src/App.css                     |    39 [32m+[m
+ Frontend/vistaride/src/App.js                      |    16 [32m+[m
+ Frontend/vistaride/src/App.test.js                 |     8 [32m+[m
+ .../LandingPage_PreLogin/PreloginLandingPage.css   |   526 [32m+[m
+ .../LandingPage_PreLogin/PreloginLandingPage.jsx   |   707 [32m+[m
+ Frontend/vistaride/src/index.css                   |    13 [32m+[m
+ Frontend/vistaride/src/index.js                    |    22 [32m+[m
+ Frontend/vistaride/src/logo.svg                    |     1 [32m+[m
+ Frontend/vistaride/src/reportWebVitals.js          |    13 [32m+[m
+ .../src/reusable_Components/LandingPageHeader.css  |    59 [32m+[m
+ .../src/reusable_Components/LandingPageHeader.jsx  |    46 [32m+[m
+ Frontend/vistaride/src/setupTests.js               |     5 [32m+[m
+ 24 files changed, 19514 insertions(+)

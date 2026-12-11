@@ -4,6 +4,9 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import './PreloginLandingPage.css';
 import LandingPageHeader from '../reusable_Components/LandingPageHeader';
+import ExploreSectionLandingPage from '../reusable_Components/ExploreSectionLandingPage';
+import RequestRide_Section from '../reusable_Components/RequestRide_Section';
+import Morewwaystosevistaride from '../reusable_Components/Morewwaystosevistaride';
 
 const API =
     (typeof process !== 'undefined' && process.env && process.env.REACT_APP_API_URL) ||
@@ -120,8 +123,8 @@ const apiRequest = async (label, path, options) => {
     } catch (e) {
         fail(
             `${label}: network failure after ${Math.round(performance.now() - started)}ms. ` +
-                'Check: server running? correct port (macOS AirPlay uses 5000)? CORS origin allowed? ' +
-                'http/https mixed content? REACT_APP_API_URL correct?',
+            'Check: server running? correct port (macOS AirPlay uses 5000)? CORS origin allowed? ' +
+            'http/https mixed content? REACT_APP_API_URL correct?',
             e
         );
         throw new Error(e.name === 'AbortError' ? `${label}: request timed out` : `${label}: network error`);
@@ -247,29 +250,7 @@ const ClickToPin = ({ onPick }) => {
     return null;
 };
 
-const ExploreSection = () => (
-    <section className="explore" aria-labelledby="explore-heading">
-        <h2 id="explore-heading" className="explore-title">
-            Explore what you can do with Vistaride
-        </h2>
-        <ul className="explore-grid">
-            {EXPLORE_CARDS.map((card) => (
-                <li key={card.id} className="explore-card">
-                    <div className="explore-card-body">
-                        <h3 className="explore-card-title">{card.title}</h3>
-                        <p className="explore-card-text">{card.text}</p>
-                        <a href={card.href} className="explore-btn">
-                            Details
-                        </a>
-                    </div>
-                    <div className="explore-card-media">
-                        <img src={card.image} alt={card.alt} loading="lazy" />
-                    </div>
-                </li>
-            ))}
-        </ul>
-    </section>
-);
+
 
 const PreloginLandingPage = () => {
     const [pickup, setPickup] = useState('');
@@ -420,9 +401,9 @@ const PreloginLandingPage = () => {
             if (!isCurrent()) return;
             if (ipData) {
                 applyPlace({ ...ipData, source: 'ip' });
-                setLocError(
-                    'Showing your approximate location. Allow location access, or search your address / drag the pin for an exact pickup.'
-                );
+                // setLocError(
+                //     'Showing your approximate location. Allow location access, or search your address / drag the pin for an exact pickup.'
+                // );
             } else {
                 setLocError('Could not detect your location. Search your address to set the pickup.');
             }
@@ -632,52 +613,6 @@ const PreloginLandingPage = () => {
                         <button type="button" className="btn-white">See prices</button>
                         <a href="/login" className="text-link">Log in to check your activity</a>
                     </div>
-
-                    {place && (
-                        <div className="map-card">
-                            <MapContainer
-                                center={[place.lat, place.lng]}
-                                zoom={17}
-                                scrollWheelZoom={false}
-                                className="map"
-                            >
-                                <TileLayer
-                                    attribution="&copy; OpenStreetMap contributors"
-                                    url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-                                />
-                                <Recenter position={[place.lat, place.lng]} />
-                                <ClickToPin onPick={movePin} />
-                                {place.accuracy && (
-                                    <Circle
-                                        center={[place.lat, place.lng]}
-                                        radius={Math.min(place.accuracy, 5000)}
-                                        pathOptions={{ color: '#276ef1', weight: 1, fillOpacity: 0.12 }}
-                                    />
-                                )}
-                                <Marker
-                                    position={[place.lat, place.lng]}
-                                    icon={youIcon}
-                                    draggable
-                                    eventHandlers={{
-                                        dragend: (e) => {
-                                            const ll = e.target.getLatLng();
-                                            movePin(ll.lat, ll.lng);
-                                        },
-                                    }}
-                                />
-                            </MapContainer>
-                            <div className="map-caption">
-                                <strong>
-                                    {SOURCE_LABEL[place.source] || 'Pickup'}
-                                    {place.source === 'gps' && place.accuracy
-                                        ? ` (accuracy about ${Math.round(place.accuracy)} m)`
-                                        : ''}
-                                </strong>
-                                <span>{place.address}</span>
-                                <span className="map-hint">Drag the pin or tap the map to fine-tune your pickup spot.</span>
-                            </div>
-                        </div>
-                    )}
                 </section>
 
                 <section className="hero-right" aria-hidden="true">
@@ -698,8 +633,14 @@ const PreloginLandingPage = () => {
                     </div>
                 </section>
             </main>
-
-            <ExploreSection />
+            {/* <ExploreSectionLandingPage /> */}
+            <div className="slidingdesignlandingpage">
+                <div className="imgsectionlanding">
+                    <img src="https://tb-static.uber.com/prod/udam-assets/f614283b-4cc9-41ab-b7d7-69e7a5bc16be.gif" alt="" />
+                </div>
+            </div>
+            <RequestRide_Section/>
+            <Morewwaystosevistaride/>
         </div>
     );
 };
