@@ -1,4 +1,6 @@
 .TopHeaderLandingPage {
+    position: relative;
+    z-index: 100;
     width: 100%;
     height: 72px;
     background-color: #000;
@@ -56,4 +58,174 @@
 
 .headerBtnWhite:hover {
     background-color: #e2e2e2;
+}
+
+/* ---------- Mobile-only pieces are hidden on desktop ---------- */
+.headerLogoMobile,
+.headerMobile,
+.mobileMenu {
+    display: none;
+}
+
+/* ---------- Medium screens: reduce the big side padding ---------- */
+@media (max-width: 1200px) {
+    .TopHeaderLandingPage {
+        padding: 0 40px;
+    }
+}
+
+/* ---------- Mobile (<= 768px) ---------- */
+@media (max-width: 768px) {
+    .TopHeaderLandingPage {
+        height: 56px;
+        padding: 0 16px;
+    }
+
+    .headerDesktop {
+        display: none;
+    }
+
+    .headerLogoMobile {
+        display: block;
+        margin-right: 0;
+        font-size: 20px;
+    }
+
+    .headerMobile {
+        display: flex;
+        gap: 8px;
+    }
+
+    .headerMobilePill {
+        height: 32px;
+        padding: 0 12px;
+        border: 0;
+        border-radius: 999px;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background-color 0.15s ease;
+    }
+
+    .headerMobilePillDark {
+        background-color: #141414;
+        color: #fff;
+    }
+    .headerMobilePillDark:hover {
+        background-color: #2b2b2b;
+    }
+
+    .headerMobilePillWhite {
+        background-color: #fff;
+        color: #000;
+    }
+    .headerMobilePillWhite:hover {
+        background-color: #e2e2e2;
+    }
+
+    .headerMenuBtn {
+        display: grid;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        background-color: #141414;
+        color: #fff;
+        cursor: pointer;
+        transition: background-color 0.15s ease;
+    }
+    .headerMenuBtn:hover {
+        background-color: #2b2b2b;
+    }
+    .headerMenuBtn:focus-visible,
+    .headerMobilePill:focus-visible {
+        outline: 2px solid #276ef1;
+        outline-offset: 2px;
+    }
+
+    /* Full-screen slide-down menu */
+    .mobileMenu {
+        position: fixed;
+        top: 56px;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        padding: 16px 16px 32px;
+        background-color: #000;
+        overflow-y: auto;
+        opacity: 0;
+        visibility: hidden;
+        transform: translateY(-8px);
+        transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s;
+    }
+    .mobileMenu.open {
+        opacity: 1;
+        visibility: visible;
+        transform: translateY(0);
+    }
+
+    .mobileMenuList {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    .mobileMenuItem {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        padding: 16px 8px;
+        border: 0;
+        border-bottom: 1px solid #1f1f1f;
+        background: none;
+        color: #fff;
+        font-family: inherit;
+        font-size: 24px;
+        font-weight: 700;
+        text-align: left;
+        cursor: pointer;
+    }
+    .mobileMenuItem:focus-visible {
+        outline: 2px solid #276ef1;
+        outline-offset: -2px;
+    }
+
+    .mobileMenuFooter {
+        display: flex;
+        gap: 12px;
+        margin-top: 24px;
+    }
+
+    .mobileMenuSecondary {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        height: 44px;
+        padding: 0 18px;
+        border: 0;
+        border-radius: 999px;
+        background-color: #141414;
+        color: #fff;
+        font-family: inherit;
+        font-size: 16px;
+        font-weight: 500;
+        cursor: pointer;
+    }
+    .mobileMenuSecondary:hover {
+        background-color: #2b2b2b;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .mobileMenu {
+        transition: none;
+    }
 }

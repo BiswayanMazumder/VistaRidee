@@ -1,11 +1,15 @@
 import ipaddress
 import logging
 import os
+import threading
 import time
 
 import requests
+from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+
+load_dotenv()
 
 logging.basicConfig(
     level=logging.DEBUG,
@@ -26,27 +30,38 @@ ALLOWED_ORIGINS = [
 CORS(app, origins=ALLOWED_ORIGINS)
 log.info("startup: allowed CORS origins = %s", ALLOWED_ORIGINS)
 
-NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
-NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
-PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse"
-PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
+NOMINATIM_BASE_URL = (
+    os.getenv("NOMINATIM_BASE_URL") or "https://nominatim.openstreetmap.org"
+).rstrip("/")
+NOMINATIM_SEARCH_URL = f"{NOMINATIM_BASE_URL}/search"
+NOMINATIM_REVERSE_URL = f"{NOMINATIM_BASE_URL}/reverse"
+NOMINATIM_USER_AGENT = (
+    os.getenv("NOMINATIM_USER_AGENT") or "VistaRide/1.0 (contact@vistaride.local)"
+).strip()
+NOMINATIM_EMAIL = (os.getenv("NOMINATIM_EMAIL") or "").strip()
+NOMINATIM_COUNTRYCODES = (os.getenv("NOMINATIM_COUNTRYCODES") or "in").strip().lower()
+NOMINATIM_LIMIT = max(1, min(int(os.getenv("NOMINATIM_LIMIT") or "6"), 20))
+
 IP_API_URL = "http://ip-api.com/json/{ip}"
 IPWHO_URL = "https://ipwho.is/{ip}"
 
-CONTACT ='biswayanmazumder27@gmail.com'
-if not CONTACT or "example.com" in CONTACT:
-    log.warning(
-        "startup: CONTACT_EMAIL is not set to a real address. Nominatim blocks placeholder User-Agents (HTTP 403)."
-    )
-    CONTACT = CONTACT or "unset"
-HEADERS = {
-    "User-Agent": f"VistaRideApp/1.0 ({CONTACT})",
-    "Accept-Language": "en",
-}
+MAX_QUERY_CHARS = 120
 TIMEOUT = 8
 CACHE_MAX = 500
 REVERSE_CACHE = {}
 SEARCH_CACHE = {}
+PLACE_CACHE = {}
+
+_rate_lock = threading.Lock()
+_last_nominatim_ts = 0.0
+
+
+class ConfigError(Exception):
+    pass
+
+
+class PlaceExpired(Exception):
+    pass
 
 
 @app.before_request
@@ -122,145 +137,215 @@ def join_unique(parts):
     return out
 
 
-def parse_nominatim(item):
-    addr = item.get("address", {}) or {}
-    city = (
+def remember(cache, key, value):
+    cache[key] = value
+    while len(cache) > CACHE_MAX:
+        cache.pop(next(iter(cache)))
+
+
+def pick_float(node, *keys):
+    for k in keys:
+        v = node.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def nominatim_get(url, params, label):
+    global _last_nominatim_ts
+    headers = {
+        "User-Agent": NOMINATIM_USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Language": "en",
+    }
+    query_params = {**params, "format": "jsonv2", "addressdetails": 1}
+    if NOMINATIM_EMAIL:
+        query_params["email"] = NOMINATIM_EMAIL
+
+    if "nominatim.openstreetmap.org" in url:
+        with _rate_lock:
+            now = time.monotonic()
+            wait_for = 1.05 - (now - _last_nominatim_ts)
+            if wait_for > 0:
+                time.sleep(wait_for)
+            _last_nominatim_ts = time.monotonic()
+
+    res = requests.get(url, params=query_params, headers=headers, timeout=TIMEOUT)
+    log.debug("nominatim %s: status=%s body=%s", label, res.status_code, res.text[:400])
+    if res.status_code == 204 or not res.content:
+        return None
+    if not res.ok:
+        raise ValueError(f"nominatim {label} {res.status_code}: {res.text[:200]}")
+    return res.json()
+
+
+def parse_nominatim_address(item):
+    addr = item.get("address") or {}
+    city = str(
         addr.get("city")
         or addr.get("town")
-        or addr.get("village")
-        or addr.get("suburb")
+        or addr.get("municipality")
+        or addr.get("county")
         or addr.get("state_district")
+        or addr.get("village")
         or ""
-    )
-    street = " ".join(p for p in [addr.get("house_number"), addr.get("road")] if p)
-    area = addr.get("neighbourhood") or addr.get("suburb") or addr.get("quarter") or ""
-    name = item.get("name") or ""
+    ).strip()
+    state = str(addr.get("state") or "").strip()
+    country = str(addr.get("country") or "India").strip()
+    country_code = str(addr.get("country_code") or "in").strip().upper()
+    street = " ".join(
+        str(p).strip()
+        for p in [
+            addr.get("house_number"),
+            addr.get("road") or addr.get("pedestrian") or addr.get("footway"),
+        ]
+        if p and str(p).strip()
+    ).strip()
+    area = str(
+        addr.get("neighbourhood")
+        or addr.get("suburb")
+        or addr.get("quarter")
+        or addr.get("residential")
+        or ""
+    ).strip()
 
-    parts = []
-    if name and name not in street:
-        parts.append(name)
-    parts = join_unique(parts + [street, area, city])
+    namedetails = item.get("namedetails") or {}
+    name = str(
+        item.get("name")
+        or namedetails.get("name")
+        or addr.get("amenity")
+        or addr.get("building")
+        or addr.get("shop")
+        or addr.get("tourism")
+        or addr.get("road")
+        or city
+        or (str(item.get("display_name") or "").split(",")[0])
+        or ""
+    ).strip()
 
-    display = item.get("display_name", "")
+    formatted = str(item.get("display_name") or "").strip()
+    short_parts = join_unique([name if name != street else "", street, area, city])
+    short_address = ", ".join(short_parts) or name or formatted
+
     return {
-        "address": display,
-        "short_address": ", ".join(parts) or display,
+        "name": name,
+        "formatted": formatted,
+        "short_address": short_address,
+        "area": area,
         "city": city,
-        "state": addr.get("state", ""),
-        "country": addr.get("country", ""),
-        "country_code": (addr.get("country_code") or "").upper(),
+        "state": state,
+        "country": country,
+        "country_code": country_code,
     }
 
 
-def parse_photon(feature):
-    p = feature.get("properties", {}) or {}
-    city = p.get("city") or p.get("town") or p.get("village") or p.get("county") or p.get("district") or ""
-    street = " ".join(x for x in [p.get("housenumber"), p.get("street")] if x)
-    area = p.get("district") or p.get("locality") or ""
-    name = p.get("name") or ""
-
-    short = join_unique([name, street, area, city])
-    full = join_unique([name, street, area, city, p.get("state"), p.get("postcode"), p.get("country")])
-    return {
-        "address": ", ".join(full),
-        "short_address": ", ".join(short) or ", ".join(full),
-        "city": city,
-        "state": p.get("state", ""),
-        "country": p.get("country", ""),
-        "country_code": (p.get("countrycode") or "").upper(),
-    }
-
-
-def nominatim_reverse(lat, lng):
-    res = requests.get(
-        NOMINATIM_REVERSE_URL,
-        params={
-            "lat": lat,
-            "lon": lng,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "zoom": 18,
-            "accept-language": "en",
-        },
-        headers=HEADERS,
-        timeout=TIMEOUT,
-    )
-    log.debug("nominatim reverse: status=%s body=%s", res.status_code, res.text[:300])
-    res.raise_for_status()
-    payload = res.json()
-    if "error" in payload:
-        raise ValueError(f"nominatim error: {payload['error']}")
-    return parse_nominatim(payload)
-
-
-def photon_reverse(lat, lng):
-    res = requests.get(
-        PHOTON_REVERSE_URL,
-        params={"lat": lat, "lon": lng, "lang": "en"},
-        headers=HEADERS,
-        timeout=TIMEOUT,
-    )
-    log.debug("photon reverse: status=%s body=%s", res.status_code, res.text[:300])
-    res.raise_for_status()
-    features = res.json().get("features") or []
-    if not features:
-        raise ValueError("photon returned no features")
-    return parse_photon(features[0])
+def build_nominatim_place_id(item):
+    place_id = item.get("place_id")
+    if place_id is not None:
+        return str(place_id)
+    osm_type = str(item.get("osm_type") or "N")[0].upper()
+    osm_id = item.get("osm_id") or ""
+    return f"{osm_type}{osm_id}"
 
 
 def nominatim_search(q, coords):
     params = {
-        "q": q,
-        "format": "jsonv2",
-        "addressdetails": 1,
-        "limit": 6,
-        "accept-language": "en",
+        "q": q[:MAX_QUERY_CHARS],
+        "limit": NOMINATIM_LIMIT,
+        "dedupe": 1,
     }
+    if NOMINATIM_COUNTRYCODES:
+        params["countrycodes"] = NOMINATIM_COUNTRYCODES
     if coords:
         lat, lng = coords
-        d = 0.5
-        params["viewbox"] = f"{lng - d},{lat + d},{lng + d},{lat - d}"
-        params["bounded"] = 0
-    res = requests.get(NOMINATIM_SEARCH_URL, params=params, headers=HEADERS, timeout=TIMEOUT)
-    log.debug("nominatim search: status=%s body=%s", res.status_code, res.text[:300])
-    res.raise_for_status()
+        delta = 0.25
+        # Nominatim viewbox order is left, top, right, bottom = min_lon, max_lat, max_lon, min_lat
+        params["viewbox"] = f"{lng - delta},{lat + delta},{lng + delta},{lat - delta}"
+        params["bounded"] = "0"
+
+    data = nominatim_get(NOMINATIM_SEARCH_URL, params, "search")
+    if not isinstance(data, list):
+        return []
+
     out = []
-    for item in res.json():
-        try:
-            out.append({"lat": float(item["lat"]), "lng": float(item["lon"]), **parse_nominatim(item)})
-        except (KeyError, TypeError, ValueError):
-            log.warning("nominatim search: skipping malformed item %s", item)
+    seen_ids = set()
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        place_id = build_nominatim_place_id(item)
+        if not place_id or place_id in seen_ids:
+            continue
+        seen_ids.add(place_id)
+
+        lat = pick_float(item, "lat", "latitude")
+        lng = pick_float(item, "lon", "lng", "longitude")
+        parsed = parse_nominatim_address(item)
+
+        secondary_parts = join_unique([parsed["area"], parsed["city"], parsed["state"]])
+        secondary = ", ".join(secondary_parts) or parsed["formatted"]
+
+        place = {
+            "lat": lat,
+            "lng": lng,
+            "place_id": place_id,
+            "address": parsed["formatted"] or parsed["short_address"],
+            "short_address": parsed["short_address"],
+            "city": parsed["city"],
+            "state": parsed["state"],
+            "country": parsed["country"],
+            "country_code": parsed["country_code"],
+        }
+        remember(PLACE_CACHE, place_id, place)
+        out.append(
+            {
+                "place_id": place_id,
+                "short_address": place["short_address"],
+                "secondary": secondary,
+                "address": place["address"],
+            }
+        )
     return out
 
 
-def photon_search(q, coords):
-    params = {"q": q, "limit": 6, "lang": "en"}
-    if coords:
-        params["lat"], params["lon"] = coords
-    res = requests.get(PHOTON_SEARCH_URL, params=params, headers=HEADERS, timeout=TIMEOUT)
-    log.debug("photon search: status=%s body=%s", res.status_code, res.text[:300])
-    res.raise_for_status()
-    out = []
-    for f in res.json().get("features") or []:
-        try:
-            lng, lat = f["geometry"]["coordinates"][:2]
-            out.append({"lat": float(lat), "lng": float(lng), **parse_photon(f)})
-        except (KeyError, TypeError, ValueError):
-            log.warning("photon search: skipping malformed feature %s", f)
-    return out
+def nominatim_place_details(place_id):
+    place = PLACE_CACHE.get(place_id)
+    if place is None:
+        raise PlaceExpired(place_id)
+    if place.get("lat") is None or place.get("lng") is None:
+        results = nominatim_search(place["address"], None)
+        if results and PLACE_CACHE.get(place_id):
+            place = PLACE_CACHE[place_id]
+        elif results:
+            matched = PLACE_CACHE.get(results[0]["place_id"])
+            if matched and matched.get("lat") is not None and matched.get("lng") is not None:
+                place = {**place, "lat": matched["lat"], "lng": matched["lng"]}
+                remember(PLACE_CACHE, place_id, place)
+    if place.get("lat") is None or place.get("lng") is None:
+        raise ValueError(f"nominatim returned no coordinates for {place['address']!r}")
+    return place
 
 
-def with_fallback(label, providers):
-    for name, fn in providers:
-        try:
-            result = fn()
-            if result:
-                log.debug("%s: %s succeeded", label, name)
-                return result
-            log.warning("%s: %s returned nothing", label, name)
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            log.exception("%s: %s failed, trying next provider", label, name)
-    return None
+def nominatim_reverse(lat, lng):
+    data = nominatim_get(
+        NOMINATIM_REVERSE_URL,
+        {"lat": lat, "lon": lng, "zoom": 18},
+        "reverse",
+    )
+    if not isinstance(data, dict) or data.get("error"):
+        raise ValueError("nominatim reverse returned no results")
+    parsed = parse_nominatim_address(data)
+    return {
+        "address": parsed["formatted"],
+        "short_address": parsed["short_address"],
+        "city": parsed["city"],
+        "state": parsed["state"],
+        "country": parsed["country"],
+        "country_code": parsed["country_code"],
+    }
 
 
 def lookup_ip_api(ip):
@@ -303,7 +388,7 @@ def lookup_ipwho(ip):
 
 @app.get("/api/health")
 def health():
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "provider": "nominatim"})
 
 
 @app.post("/api/location/reverse")
@@ -320,18 +405,14 @@ def reverse_geocode():
     if place is not None:
         log.debug("reverse: cache hit for %s", key)
     else:
-        place = with_fallback(
-            "reverse",
-            [
-                ("nominatim", lambda: nominatim_reverse(lat, lng)),
-                ("photon", lambda: photon_reverse(lat, lng)),
-            ],
-        )
-        if not place:
+        try:
+            place = nominatim_reverse(lat, lng)
+        except ConfigError as e:
+            return error(str(e), 500)
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+            log.exception("reverse: nominatim lookup failed")
             return error("Could not look up the address right now.", 502)
-        if len(REVERSE_CACHE) >= CACHE_MAX:
-            REVERSE_CACHE.clear()
-        REVERSE_CACHE[key] = place
+        remember(REVERSE_CACHE, key, place)
 
     result = {
         "ok": True,
@@ -356,24 +437,40 @@ def search_places():
     key = (q.lower(), round(coords[0], 1) if coords else None, round(coords[1], 1) if coords else None)
 
     results = SEARCH_CACHE.get(key)
-    if results is not None:
+    if results is not None and all(r["place_id"] in PLACE_CACHE for r in results):
         log.debug("search: cache hit for %s", key)
     else:
-        results = with_fallback(
-            "search",
-            [
-                ("nominatim", lambda: nominatim_search(q, coords)),
-                ("photon", lambda: photon_search(q, coords)),
-            ],
-        )
-        if results is None:
+        try:
+            results = nominatim_search(q, coords)
+        except ConfigError as e:
+            return error(str(e), 500)
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            log.exception("search: nominatim search failed")
             return error("Could not search right now.", 502)
-        if len(SEARCH_CACHE) >= CACHE_MAX:
-            SEARCH_CACHE.clear()
-        SEARCH_CACHE[key] = results
+        remember(SEARCH_CACHE, key, results)
 
     log.debug("search: returning %d results", len(results))
     return jsonify({"ok": True, "results": results})
+
+
+@app.get("/api/location/details")
+def place_details():
+    place_id = (request.args.get("place_id") or "").strip()
+    log.debug("details: place_id=%r", place_id)
+    if not place_id or len(place_id) > 64:
+        return error("A valid 'place_id' is required.")
+
+    try:
+        place = nominatim_place_details(place_id)
+    except PlaceExpired:
+        return error("That suggestion expired. Please search again.", 404)
+    except ConfigError as e:
+        return error(str(e), 500)
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        log.exception("details: nominatim place lookup failed")
+        return error("Could not load that place right now.", 502)
+
+    return jsonify({"ok": True, "source": "search", "accuracy": None, **place})
 
 
 @app.get("/api/location/ip")

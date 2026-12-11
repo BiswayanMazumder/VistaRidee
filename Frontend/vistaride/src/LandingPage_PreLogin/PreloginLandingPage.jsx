@@ -1,10 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Circle, useMap, useMapEvents } from 'react-leaflet';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
 import './PreloginLandingPage.css';
 import LandingPageHeader from '../reusable_Components/LandingPageHeader';
-import ExploreSectionLandingPage from '../reusable_Components/ExploreSectionLandingPage';
 import RequestRide_Section from '../reusable_Components/RequestRide_Section';
 import Morewwaystosevistaride from '../reusable_Components/Morewwaystosevistaride';
 
@@ -18,8 +14,8 @@ const FIRST_FIX_WAIT_MS = 30000;
 const REFINE_WAIT_MS = 15000;
 const TARGET_ACCURACY = 30;
 const ROUGH_ACCURACY = 100;
-const SEARCH_DEBOUNCE_MS = 600;
-const SEARCH_MIN_CHARS = 4;
+const SEARCH_DEBOUNCE_MS = 400;
+const SEARCH_MIN_CHARS = 3;
 
 const log = (...args) => DEBUG && console.log('[Vistaride]', ...args);
 const warn = (...args) => DEBUG && console.warn('[Vistaride]', ...args);
@@ -35,80 +31,24 @@ const COLLAGE = {
 
 const PICKUP_OPTIONS = ['Pickup now', 'Schedule later'];
 
-const SOURCE_LABEL = {
-    gps: 'You are here',
-    manual: 'Pickup pin',
-    search: 'Selected location',
-    ip: 'Approximate location',
-};
-
-const RIDE_IMG =
-    'https://mobile-content.uber.com/launch-experience/nava-icons-may-2026/light-mode/Sedan-160-temp.png';
-const RESERVE_IMG =
-    'https://cn-geo1.uber.com/static/mobile-content/launch-experience/nava-icons-may-2026/light-mode/Calendar-351-temp.png';
-const INTERCITY_IMG = 'https://mobile-content.uber.com/launch-experience/intercity.png';
-const PARCEL_IMG = 'https://cn-geo1.uber.com/static/mobile-content/Courier.png';
-
-const EXPLORE_CARDS = [
-    {
-        id: 'ride',
-        title: 'Ride',
-        text: 'Go anywhere with Vistaride. Request a ride, hop in, and go.',
-        image: RIDE_IMG,
-        href: '/ride',
-        alt: 'White sedan',
-    },
-    {
-        id: 'reserve',
-        title: 'Reserve',
-        text: 'Reserve your ride in advance so you can relax on the day of your trip.',
-        image: RESERVE_IMG,
-        href: '/reserve',
-        alt: 'Calendar with a confirmed date',
-    },
-    {
-        id: 'intercity',
-        title: 'Intercity',
-        text: 'Get convenient, affordable outstation cabs anytime at your door.',
-        image: INTERCITY_IMG,
-        href: '/intercity',
-        alt: 'Traveller with a suitcase beside a car',
-    },
-    {
-        id: 'parcel',
-        title: 'Parcel',
-        text: 'Vistaride makes same-day item delivery easier than ever.',
-        image: PARCEL_IMG,
-        href: '/parcel',
-        alt: 'Courier carrying a parcel',
-    },
-    {
-        id: 'airport',
-        title: 'Airport',
-        text: 'Request a ride to or from the airport with room for your luggage.',
-        image: 'https://tb-static.uber.com/prod/uber-static/airport-nava-tile.png',
-        href: '/airport',
-        alt: 'Two suitcases',
-    },
-    {
-        id: 'seniors',
-        title: 'Seniors',
-        text: 'Request a ride with extra assistance, from your door to your destination.',
-        image: 'https://cn-geo1.uber.com/static/mobile-content/launch-experience/nava-icons-may-2026/light-mode/PersonSenior-251-temp.png',
-        href: '/seniors',
-        alt: 'Senior woman walking with a bag',
-    },
-];
-
-const youIcon = L.divIcon({
-    className: 'you-marker',
-    html: '<span></span>',
-    iconSize: [22, 22],
-    iconAnchor: [11, 11],
-});
-
 const cityText = (d) =>
     d && d.city ? `${d.city}, ${d.country_code || ''}`.replace(/, $/, '') : '';
+
+const newSession = () =>
+    window.crypto && window.crypto.randomUUID
+        ? window.crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+
+const isValidNumber = (val) => typeof val === 'number' && Number.isFinite(val);
+
+const buildSearchUrl = (query, session, bias) => {
+    const qs = new URLSearchParams({ q: query, session });
+    if (bias && isValidNumber(bias.lat) && isValidNumber(bias.lng)) {
+        qs.set('lat', String(bias.lat));
+        qs.set('lng', String(bias.lng));
+    }
+    return `/api/location/search?${qs.toString()}`;
+};
 
 const apiRequest = async (label, path, options) => {
     const url = `${API}${path}`;
@@ -231,30 +171,121 @@ const reverseLookup = async (lat, lng, accuracy, source) => {
     }
 };
 
-const Recenter = ({ position }) => {
-    const map = useMap();
-    useEffect(() => {
-        log('map: recentering', position);
-        map.setView(position, Math.max(map.getZoom(), 16));
-    }, [map, position]);
-    return null;
+const PinIcon = () => (
+    <svg viewBox="0 0 24 24" width="20" height="20">
+        <path
+            fill="currentColor"
+            d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"
+        />
+    </svg>
+);
+
+const SuggestionList = ({ items, onPick }) => (
+    <ul className="suggestions" role="listbox">
+        {items.map((s) => (
+            <li key={s.place_id} role="presentation">
+                <button type="button" role="option" className="suggestion-item" onClick={() => onPick(s)}>
+                    <span className="suggestion-icon" aria-hidden="true">
+                        <PinIcon />
+                    </span>
+                    <span className="suggestion-text">
+                        <strong>{s.short_address || s.address}</strong>
+                        <span>{s.secondary || s.address}</span>
+                    </span>
+                </button>
+            </li>
+        ))}
+        <li className="suggestions-attrib" role="presentation">
+            Powered by OpenStreetMap
+        </li>
+    </ul>
+);
+
+const usePlaceSearch = (bias) => {
+    const [text, setText] = useState('');
+    const [suggestions, setSuggestions] = useState([]);
+    const [place, setPlace] = useState(null);
+    const [error, setError] = useState('');
+    const boxRef = useRef(null);
+    const timer = useRef(null);
+    const seq = useRef(0);
+    const pick = useRef(0);
+    const session = useRef(newSession());
+    const biasRef = useRef(bias);
+    biasRef.current = bias;
+
+    useEffect(() => () => clearTimeout(timer.current), []);
+
+    const onChange = (e) => {
+        const value = e.target.value;
+        setText(value);
+        setPlace(null);
+        setError('');
+        clearTimeout(timer.current);
+        pick.current += 1;
+        const mySeq = ++seq.current;
+
+        if (value.trim().length < SEARCH_MIN_CHARS) {
+            setSuggestions([]);
+            return;
+        }
+
+        timer.current = setTimeout(async () => {
+            try {
+                const path = buildSearchUrl(value.trim(), session.current, biasRef.current);
+                const data = await apiRequest('dropoff search', path);
+                if (mySeq !== seq.current) return;
+                setSuggestions(Array.isArray(data.results) ? data.results : []);
+            } catch (err) {
+                warn('dropoff search failed:', err.message);
+                if (mySeq === seq.current) {
+                    setSuggestions([]);
+                    setError('Could not search right now. Please try again.');
+                }
+            }
+        }, SEARCH_DEBOUNCE_MS);
+    };
+
+    const choose = async (s) => {
+        clearTimeout(timer.current);
+        seq.current += 1;
+        const myPick = ++pick.current;
+        setSuggestions([]);
+        setError('');
+        setText(s.short_address || s.address || '');
+
+        const used = session.current;
+        session.current = newSession();
+
+        try {
+            const qs = new URLSearchParams({ place_id: s.place_id, session: used });
+            const data = await apiRequest('dropoff details', `/api/location/details?${qs.toString()}`);
+            if (myPick !== pick.current) return;
+            setPlace({ ...data, source: 'search', accuracy: null });
+            setText(data.short_address || data.address || '');
+        } catch (err) {
+            warn('dropoff details failed:', err.message);
+            if (myPick === pick.current) setError('Could not load that place. Try another search.');
+        }
+    };
+
+    const clear = () => {
+        clearTimeout(timer.current);
+        seq.current += 1;
+        pick.current += 1;
+        setText('');
+        setPlace(null);
+        setError('');
+        setSuggestions([]);
+    };
+
+    const closeSuggestions = () => setSuggestions([]);
+
+    return { text, suggestions, place, error, boxRef, onChange, choose, clear, closeSuggestions };
 };
-
-const ClickToPin = ({ onPick }) => {
-    useMapEvents({
-        click: (e) => {
-            log('map: clicked', e.latlng);
-            onPick(e.latlng.lat, e.latlng.lng);
-        },
-    });
-    return null;
-};
-
-
 
 const PreloginLandingPage = () => {
     const [pickup, setPickup] = useState('');
-    const [dropoff, setDropoff] = useState('');
 
     const [mode, setMode] = useState(PICKUP_OPTIONS[0]);
     const [open, setOpen] = useState(false);
@@ -267,12 +298,14 @@ const PreloginLandingPage = () => {
     const [locating, setLocating] = useState(false);
     const [locError, setLocError] = useState('');
     const [suggestions, setSuggestions] = useState([]);
+    const dropoff = usePlaceSearch(place);
 
     const runRef = useRef(0);
-    const pinRef = useRef(0);
+    const pickRef = useRef(0);
     const manualRef = useRef(false);
     const searchTimer = useRef(null);
     const searchSeq = useRef(0);
+    const sessionRef = useRef(newSession());
 
     useEffect(() => {
         document.title = 'Earn Money by Driving or Get a Ride Now | Vistaride India';
@@ -309,11 +342,13 @@ const PreloginLandingPage = () => {
         const onDown = (e) => {
             if (dropdownRef.current && !dropdownRef.current.contains(e.target)) setOpen(false);
             if (pickupBoxRef.current && !pickupBoxRef.current.contains(e.target)) setSuggestions([]);
+            if (dropoff.boxRef.current && !dropoff.boxRef.current.contains(e.target)) dropoff.closeSuggestions();
         };
         const onKey = (e) => {
             if (e.key === 'Escape') {
                 setOpen(false);
                 setSuggestions([]);
+                dropoff.closeSuggestions();
             }
         };
         document.addEventListener('mousedown', onDown);
@@ -326,12 +361,7 @@ const PreloginLandingPage = () => {
 
     const applyPlace = (data) => {
         log('applyPlace:', data);
-        if (
-            typeof data.lat !== 'number' ||
-            typeof data.lng !== 'number' ||
-            Number.isNaN(data.lat) ||
-            Number.isNaN(data.lng)
-        ) {
+        if (!isValidNumber(data.lat) || !isValidNumber(data.lng)) {
             fail('applyPlace: invalid coordinates, ignoring', data);
             return;
         }
@@ -392,7 +422,7 @@ const PreloginLandingPage = () => {
             applyPlace(data);
             if (accuracy > ROUGH_ACCURACY) {
                 setLocError(
-                    `Your device gave a rough fix (about ${Math.round(accuracy)} m). Drag the pin or search your address to set the exact pickup spot.`
+                    `Your device gave a rough fix (about ${Math.round(accuracy)} m). Search your address to set the exact pickup spot.`
                 );
             }
         } catch (gpsErr) {
@@ -401,9 +431,6 @@ const PreloginLandingPage = () => {
             if (!isCurrent()) return;
             if (ipData) {
                 applyPlace({ ...ipData, source: 'ip' });
-                // setLocError(
-                //     'Showing your approximate location. Allow location access, or search your address / drag the pin for an exact pickup.'
-                // );
             } else {
                 setLocError('Could not detect your location. Search your address to set the pickup.');
             }
@@ -413,26 +440,10 @@ const PreloginLandingPage = () => {
         }
     };
 
-    const movePin = async (lat, lng) => {
-        manualRef.current = true;
-        runRef.current += 1;
-        const pinId = ++pinRef.current;
-        log(`movePin: #${pinId}`, { lat, lng });
-        setLocating(false);
-        setLocError('');
-        setSuggestions([]);
-        setPlace({ ok: true, source: 'manual', lat, lng, accuracy: null, address: 'Finding address...' });
-        const data = await reverseLookup(lat, lng, null, 'manual');
-        if (pinId !== pinRef.current) {
-            log(`movePin: #${pinId} superseded, discarding`);
-            return;
-        }
-        applyPlace(data);
-    };
-
     const handlePickupChange = (e) => {
         const value = e.target.value;
         setPickup(value);
+        setLocError('');
         clearTimeout(searchTimer.current);
         const seq = ++searchSeq.current;
 
@@ -443,32 +454,57 @@ const PreloginLandingPage = () => {
 
         searchTimer.current = setTimeout(async () => {
             try {
-                const qs = new URLSearchParams({ q: value.trim() });
-                if (place) {
-                    qs.set('lat', place.lat);
-                    qs.set('lng', place.lng);
-                }
-                const data = await apiRequest('search', `/api/location/search?${qs.toString()}`);
+                const path = buildSearchUrl(value.trim(), sessionRef.current, place);
+                const data = await apiRequest('search', path);
                 if (seq !== searchSeq.current) return;
-                setSuggestions(data.results || []);
+                setSuggestions(Array.isArray(data.results) ? data.results : []);
             } catch (err) {
                 warn('search failed:', err.message);
-                if (seq === searchSeq.current) setSuggestions([]);
+                if (seq === searchSeq.current) {
+                    setSuggestions([]);
+                    setLocError('Could not search right now. Please try again.');
+                }
             }
         }, SEARCH_DEBOUNCE_MS);
     };
 
-    const pickSuggestion = (s) => {
+    const clearPickup = () => {
+        clearTimeout(searchTimer.current);
+        searchSeq.current += 1;
+        setPickup('');
+        setSuggestions([]);
+        setLocError('');
+    };
+
+    const pickSuggestion = async (s) => {
         log('suggestion: selected', s);
         manualRef.current = true;
         runRef.current += 1;
-        pinRef.current += 1;
         searchSeq.current += 1;
+        const pickId = ++pickRef.current;
         clearTimeout(searchTimer.current);
         setSuggestions([]);
         setLocating(false);
         setLocError('');
-        applyPlace({ ...s, ok: true, source: 'search', accuracy: null });
+        setPickup(s.short_address || s.address || '');
+
+        const session = sessionRef.current;
+        sessionRef.current = newSession();
+
+        try {
+            const qs = new URLSearchParams({ place_id: s.place_id, session });
+            const data = await apiRequest('details', `/api/location/details?${qs.toString()}`);
+            if (pickId !== pickRef.current) {
+                log(`suggestion: #${pickId} superseded, discarding`);
+                return;
+            }
+            applyPlace({ ...data, source: 'search', accuracy: null });
+        } catch (err) {
+            warn('details failed:', err.message);
+            if (pickId === pickRef.current) {
+                setLocError('Could not load that place. Try another search.');
+            }
+        }
     };
 
     const choose = (option) => {
@@ -564,6 +600,22 @@ const PreloginLandingPage = () => {
                                 onChange={handlePickupChange}
                                 autoComplete="off"
                             />
+                            {pickup && (
+                                <button
+                                    type="button"
+                                    className="clear-btn"
+                                    onClick={clearPickup}
+                                    aria-label="Clear pickup location"
+                                    title="Clear"
+                                >
+                                    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                                        <path
+                                            fill="currentColor"
+                                            d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.3 12.9-1.4 1.4-2.9-2.9-2.9 2.9-1.4-1.4 2.9-2.9-2.9-2.9 1.4-1.4 2.9 2.9 2.9-2.9 1.4 1.4-2.9 2.9 2.9 2.9z"
+                                        />
+                                    </svg>
+                                </button>
+                            )}
                             <button
                                 type="button"
                                 className={`locate-btn ${locating ? 'busy' : ''}`}
@@ -579,35 +631,69 @@ const PreloginLandingPage = () => {
 
                             {suggestions.length > 0 && (
                                 <ul className="suggestions" role="listbox">
-                                    {suggestions.map((s, i) => (
-                                        <li key={`${s.lat}-${s.lng}-${i}`} role="presentation">
+                                    {suggestions.map((s) => (
+                                        <li key={s.place_id} role="presentation">
                                             <button
                                                 type="button"
                                                 role="option"
                                                 className="suggestion-item"
                                                 onClick={() => pickSuggestion(s)}
                                             >
-                                                <strong>{s.short_address || s.address}</strong>
-                                                <span>{s.address}</span>
+                                                <span className="suggestion-icon" aria-hidden="true">
+                                                    <svg viewBox="0 0 24 24" width="20" height="20">
+                                                        <path
+                                                            fill="currentColor"
+                                                            d="M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"
+                                                        />
+                                                    </svg>
+                                                </span>
+                                                <span className="suggestion-text">
+                                                    <strong>{s.short_address || s.address}</strong>
+                                                    <span>{s.secondary || s.address}</span>
+                                                </span>
                                             </button>
                                         </li>
                                     ))}
+                                    <li className="suggestions-attrib" role="presentation">
+                                        Powered by OpenStreetMap
+                                    </li>
                                 </ul>
                             )}
                         </div>
 
-                        <label className="route-input">
+                        <div className="route-input" ref={dropoff.boxRef}>
                             <span className="square" aria-hidden="true" />
                             <input
                                 type="text"
                                 placeholder="Dropoff location"
-                                value={dropoff}
-                                onChange={(e) => setDropoff(e.target.value)}
+                                value={dropoff.text}
+                                onChange={dropoff.onChange}
+                                autoComplete="off"
                             />
-                        </label>
+                            {dropoff.text && (
+                                <button
+                                    type="button"
+                                    className="clear-btn"
+                                    onClick={dropoff.clear}
+                                    aria-label="Clear dropoff location"
+                                    title="Clear"
+                                >
+                                    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+                                        <path
+                                            fill="currentColor"
+                                            d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.3 12.9-1.4 1.4-2.9-2.9-2.9 2.9-1.4-1.4 2.9-2.9-2.9-2.9 1.4-1.4 2.9 2.9 2.9-2.9 1.4 1.4-2.9 2.9 2.9 2.9z"
+                                        />
+                                    </svg>
+                                </button>
+                            )}
+                            {dropoff.suggestions.length > 0 && (
+                                <SuggestionList items={dropoff.suggestions} onPick={dropoff.choose} />
+                            )}
+                        </div>
                     </div>
 
                     {locError && <p className="loc-msg" role="status">{locError}</p>}
+                    {dropoff.error && <p className="loc-msg" role="status">{dropoff.error}</p>}
 
                     <div className="hero-actions">
                         <button type="button" className="btn-white">See prices</button>
@@ -633,14 +719,14 @@ const PreloginLandingPage = () => {
                     </div>
                 </section>
             </main>
-            {/* <ExploreSectionLandingPage /> */}
+
             <div className="slidingdesignlandingpage">
                 <div className="imgsectionlanding">
                     <img src="https://tb-static.uber.com/prod/udam-assets/f614283b-4cc9-41ab-b7d7-69e7a5bc16be.gif" alt="" />
                 </div>
             </div>
-            <RequestRide_Section/>
-            <Morewwaystosevistaride/>
+            <RequestRide_Section />
+            <Morewwaystosevistaride />
         </div>
     );
 };

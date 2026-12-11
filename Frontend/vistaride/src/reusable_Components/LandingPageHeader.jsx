@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { useState, useEffect } from 'react'
 import './LandingPageHeader.css'
 
 const GlobeIcon = () => (
@@ -15,22 +15,73 @@ const ChevronIcon = () => (
     </svg>
 )
 
+const MenuIcon = () => (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+        <line x1="4" y1="7" x2="20" y2="7" />
+        <line x1="4" y1="12" x2="20" y2="12" />
+        <line x1="4" y1="17" x2="20" y2="17" />
+    </svg>
+)
+
+const CloseIcon = () => (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+        <line x1="5" y1="5" x2="19" y2="19" />
+        <line x1="19" y1="5" x2="5" y2="19" />
+    </svg>
+)
+
+const NAV_LINKS = ['Ride', 'Drive', 'Travel', 'Business']
+
 const LandingPageHeader = () => {
+    const [menuOpen, setMenuOpen] = useState(false)
+
+    // Close the menu on Escape
+    useEffect(() => {
+        const onKeyDown = (e) => {
+            if (e.key === 'Escape') setMenuOpen(false)
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+    }, [])
+
+    // Close the menu automatically when the screen grows to desktop size
+    useEffect(() => {
+        const mq = window.matchMedia('(min-width: 769px)')
+        const onChange = (e) => {
+            if (e.matches) setMenuOpen(false)
+        }
+        mq.addEventListener('change', onChange)
+        return () => mq.removeEventListener('change', onChange)
+    }, [])
+
+    // Lock page scroll while the mobile menu is open
+    useEffect(() => {
+        const prev = document.body.style.overflow
+        document.body.style.overflow = menuOpen ? 'hidden' : prev
+        return () => {
+            document.body.style.overflow = prev
+        }
+    }, [menuOpen])
+
     return (
         <header className="TopHeaderLandingPage">
-            <div className="headerGroup">
+            {/* ===== Desktop left ===== */}
+            <div className="headerGroup headerDesktop">
                 <span className="headerLogo">Vistaride</span>
-                <button className="headerBtn">Ride</button>
-                <button className="headerBtn">Drive</button>
-                <button className="headerBtn">Travel</button>
-                <button className="headerBtn">Business</button>
+                {NAV_LINKS.map((link) => (
+                    <button key={link} className="headerBtn">{link}</button>
+                ))}
                 <button className="headerBtn">
                     About
                     <ChevronIcon />
                 </button>
             </div>
 
-            <div className="headerGroup">
+            {/* ===== Mobile logo ===== */}
+            <span className="headerLogo headerLogoMobile">Vistaride</span>
+
+            {/* ===== Desktop right ===== */}
+            <div className="headerGroup headerDesktop">
                 <button className="headerBtn">
                     <GlobeIcon />
                     EN
@@ -39,6 +90,58 @@ const LandingPageHeader = () => {
                 <button className="headerBtn">Log in</button>
                 <button className="headerBtn headerBtnWhite">Sign up</button>
             </div>
+
+            {/* ===== Mobile right ===== */}
+            <div className="headerGroup headerMobile">
+                <button className="headerMobilePill headerMobilePillDark">Log in</button>
+                <button className="headerMobilePill headerMobilePillWhite">Sign up</button>
+                <button
+                    className="headerMenuBtn"
+                    aria-label={menuOpen ? 'Close menu' : 'Open menu'}
+                    aria-expanded={menuOpen}
+                    aria-controls="mobileMenu"
+                    onClick={() => setMenuOpen((o) => !o)}
+                >
+                    {menuOpen ? <CloseIcon /> : <MenuIcon />}
+                </button>
+            </div>
+
+            {/* ===== Mobile slide-down menu ===== */}
+            <nav
+                id="mobileMenu"
+                className={`mobileMenu ${menuOpen ? 'open' : ''}`}
+                aria-hidden={!menuOpen}
+            >
+                <ul className="mobileMenuList">
+                    {NAV_LINKS.map((link) => (
+                        <li key={link}>
+                            <button
+                                className="mobileMenuItem"
+                                tabIndex={menuOpen ? 0 : -1}
+                                onClick={() => setMenuOpen(false)}
+                            >
+                                {link}
+                            </button>
+                        </li>
+                    ))}
+                    <li>
+                        <button className="mobileMenuItem" tabIndex={menuOpen ? 0 : -1}>
+                            About
+                            <ChevronIcon />
+                        </button>
+                    </li>
+                </ul>
+
+                <div className="mobileMenuFooter">
+                    <button className="mobileMenuSecondary" tabIndex={menuOpen ? 0 : -1}>
+                        <GlobeIcon />
+                        EN
+                    </button>
+                    <button className="mobileMenuSecondary" tabIndex={menuOpen ? 0 : -1}>
+                        Help
+                    </button>
+                </div>
+            </nav>
         </header>
     )
 }
