@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import math
 import os
 import threading
 import time
@@ -41,6 +42,7 @@ NOMINATIM_USER_AGENT = (
 NOMINATIM_EMAIL = (os.getenv("NOMINATIM_EMAIL") or "").strip()
 NOMINATIM_COUNTRYCODES = (os.getenv("NOMINATIM_COUNTRYCODES") or "in").strip().lower()
 NOMINATIM_LIMIT = max(1, min(int(os.getenv("NOMINATIM_LIMIT") or "6"), 20))
+SEARCH_RADIUS_KM = max(1.0, min(float(os.getenv("SEARCH_RADIUS_KM") or "25"), 100.0))
 
 IP_API_URL = "http://ip-api.com/json/{ip}"
 IPWHO_URL = "https://ipwho.is/{ip}"
@@ -48,9 +50,11 @@ IPWHO_URL = "https://ipwho.is/{ip}"
 MAX_QUERY_CHARS = 120
 TIMEOUT = 8
 CACHE_MAX = 500
+IP_CACHE_TTL = 600
 REVERSE_CACHE = {}
 SEARCH_CACHE = {}
 PLACE_CACHE = {}
+IP_CACHE = {}
 
 _rate_lock = threading.Lock()
 _last_nominatim_ts = 0.0
@@ -112,6 +116,30 @@ def valid_coords(lat, lng):
         log.warning("valid_coords: out of range lat=%s lng=%s", lat, lng)
         return None
     return lat, lng
+
+
+def haversine_km(lat1, lng1, lat2, lng2):
+    r = 6371.0088
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lam = math.radians(lng2 - lng1)
+    a = (
+        math.sin(d_phi / 2) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(d_lam / 2) ** 2
+    )
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def build_viewbox(lat, lng, radius_km):
+    lat_delta = radius_km / 111.32
+    cos_lat = max(math.cos(math.radians(lat)), 0.01)
+    lng_delta = radius_km / (111.32 * cos_lat)
+    min_lng = max(-180.0, lng - lng_delta)
+    max_lng = min(180.0, lng + lng_delta)
+    min_lat = max(-90.0, lat - lat_delta)
+    max_lat = min(90.0, lat + lat_delta)
+    # Nominatim viewbox order: left, top, right, bottom = min_lon, max_lat, max_lon, min_lat
+    return f"{min_lng:.6f},{max_lat:.6f},{max_lng:.6f},{min_lat:.6f}"
 
 
 def client_ip():
@@ -252,26 +280,28 @@ def build_nominatim_place_id(item):
     return f"{osm_type}{osm_id}"
 
 
-def nominatim_search(q, coords):
+def nominatim_search(q, coords, radius_km=SEARCH_RADIUS_KM, strict_nearby=True):
+    if strict_nearby and not coords:
+        return []
+
+    fetch_limit = min(NOMINATIM_LIMIT * 2, 20) if (coords and strict_nearby) else NOMINATIM_LIMIT
     params = {
         "q": q[:MAX_QUERY_CHARS],
-        "limit": NOMINATIM_LIMIT,
+        "limit": fetch_limit,
         "dedupe": 1,
     }
     if NOMINATIM_COUNTRYCODES:
         params["countrycodes"] = NOMINATIM_COUNTRYCODES
     if coords:
         lat, lng = coords
-        delta = 0.25
-        # Nominatim viewbox order is left, top, right, bottom = min_lon, max_lat, max_lon, min_lat
-        params["viewbox"] = f"{lng - delta},{lat + delta},{lng + delta},{lat - delta}"
-        params["bounded"] = "0"
+        params["viewbox"] = build_viewbox(lat, lng, radius_km)
+        params["bounded"] = "1" if strict_nearby else "0"
 
     data = nominatim_get(NOMINATIM_SEARCH_URL, params, "search")
     if not isinstance(data, list):
         return []
 
-    out = []
+    candidates = []
     seen_ids = set()
     for item in data:
         if not isinstance(item, dict):
@@ -283,8 +313,16 @@ def nominatim_search(q, coords):
 
         lat = pick_float(item, "lat", "latitude")
         lng = pick_float(item, "lon", "lng", "longitude")
-        parsed = parse_nominatim_address(item)
+        distance_km = None
 
+        if coords and strict_nearby:
+            if lat is None or lng is None:
+                continue
+            distance_km = haversine_km(coords[0], coords[1], lat, lng)
+            if distance_km > radius_km:
+                continue
+
+        parsed = parse_nominatim_address(item)
         secondary_parts = join_unique([parsed["area"], parsed["city"], parsed["state"]])
         secondary = ", ".join(secondary_parts) or parsed["formatted"]
 
@@ -299,15 +337,24 @@ def nominatim_search(q, coords):
             "country": parsed["country"],
             "country_code": parsed["country_code"],
         }
-        remember(PLACE_CACHE, place_id, place)
-        out.append(
-            {
-                "place_id": place_id,
-                "short_address": place["short_address"],
-                "secondary": secondary,
-                "address": place["address"],
-            }
-        )
+        suggestion = {
+            "place_id": place_id,
+            "short_address": place["short_address"],
+            "secondary": secondary,
+            "address": place["address"],
+        }
+        if distance_km is not None:
+            suggestion["distance_km"] = round(distance_km, 2)
+
+        candidates.append((distance_km if distance_km is not None else 0.0, place, suggestion))
+
+    if coords and strict_nearby:
+        candidates.sort(key=lambda entry: entry[0])
+
+    out = []
+    for _, place, suggestion in candidates[:NOMINATIM_LIMIT]:
+        remember(PLACE_CACHE, place["place_id"], place)
+        out.append(suggestion)
     return out
 
 
@@ -316,7 +363,7 @@ def nominatim_place_details(place_id):
     if place is None:
         raise PlaceExpired(place_id)
     if place.get("lat") is None or place.get("lng") is None:
-        results = nominatim_search(place["address"], None)
+        results = nominatim_search(place["address"], None, strict_nearby=False)
         if results and PLACE_CACHE.get(place_id):
             place = PLACE_CACHE[place_id]
         elif results:
@@ -386,6 +433,27 @@ def lookup_ipwho(ip):
     }
 
 
+def resolve_ip_location():
+    ip = client_ip()
+    cache_key = ip or "__server__"
+    cached = IP_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached["ts"]) < IP_CACHE_TTL:
+        return cached["data"]
+
+    found = None
+    for name, fn in (("ip-api", lookup_ip_api), ("ipwho.is", lookup_ipwho)):
+        try:
+            found = fn(ip)
+            log.debug("ip_location: %s succeeded", name)
+            break
+        except (requests.RequestException, ValueError, KeyError):
+            log.exception("ip_location: %s failed", name)
+
+    if found:
+        remember(IP_CACHE, cache_key, {"ts": time.monotonic(), "data": found})
+    return found
+
+
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True, "provider": "nominatim"})
@@ -434,14 +502,29 @@ def search_places():
         return error("Query is too short.")
 
     coords = valid_coords(request.args.get("lat"), request.args.get("lng"))
-    key = (q.lower(), round(coords[0], 1) if coords else None, round(coords[1], 1) if coords else None)
+    if not coords:
+        found = resolve_ip_location()
+        if found:
+            coords = valid_coords(found.get("lat"), found.get("lng"))
+    if not coords:
+        return error("Current location ('lat' and 'lng') is required to search nearby places.", 400)
+
+    raw_radius = request.args.get("radius_km")
+    radius_km = SEARCH_RADIUS_KM
+    if raw_radius not in (None, ""):
+        try:
+            radius_km = max(1.0, min(float(raw_radius), 100.0))
+        except ValueError:
+            return error("Invalid 'radius_km' parameter.")
+
+    key = (q.lower(), round(coords[0], 2), round(coords[1], 2), round(radius_km, 1))
 
     results = SEARCH_CACHE.get(key)
     if results is not None and all(r["place_id"] in PLACE_CACHE for r in results):
         log.debug("search: cache hit for %s", key)
     else:
         try:
-            results = nominatim_search(q, coords)
+            results = nominatim_search(q, coords, radius_km=radius_km, strict_nearby=True)
         except ConfigError as e:
             return error(str(e), 500)
         except (requests.RequestException, ValueError, KeyError, TypeError):
@@ -449,7 +532,7 @@ def search_places():
             return error("Could not search right now.", 502)
         remember(SEARCH_CACHE, key, results)
 
-    log.debug("search: returning %d results", len(results))
+    log.debug("search: returning %d nearby results (radius=%.1fkm)", len(results), radius_km)
     return jsonify({"ok": True, "results": results})
 
 
@@ -475,17 +558,7 @@ def place_details():
 
 @app.get("/api/location/ip")
 def ip_location():
-    ip = client_ip()
-    found = None
-
-    for name, fn in (("ip-api", lookup_ip_api), ("ipwho.is", lookup_ipwho)):
-        try:
-            found = fn(ip)
-            log.debug("ip_location: %s succeeded", name)
-            break
-        except (requests.RequestException, ValueError, KeyError):
-            log.exception("ip_location: %s failed", name)
-
+    found = resolve_ip_location()
     if not found:
         return error("Could not detect your location.", 502)
 

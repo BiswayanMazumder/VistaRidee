@@ -1,0 +1,65 @@
+.dvvhjnvkdfm {
+    height: 100vh;
+    width: 100vw;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+}
+
+.signupheader {
+    width: 100vw;
+    height: 80px;
+    background-color: black;
+}
+
+.headertxtsignup {
+    display: flex;
+    color: white;
+    height: 80px;
+    align-items: center;
+    margin-left: 8vw;
+    font-size: 25px;
+    font-weight: 500;
+}
+
+.logindetails {
+    display: flex;
+    width: 100vw;
+    height: fit-content;
+    margin-top: 50px;
+    justify-content: center;
+    align-items: start;
+}
+
+.loginheadertxt {
+    width: fit-content;
+    display: flex;
+    justify-content: center;
+    font-size: 25px;
+    font-weight: 600;
+    flex-direction: column;
+}
+
+.emailinputlogin {
+    margin-top: 20px;
+    width: 100%;
+    box-sizing: border-box;
+    height: 50px;
+    background-color: #ECECEC;
+    border: 1px solid #ECECEC;
+    border-radius: 5px;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    margin-right: 10px;
+}
+.confirmlogin{
+    margin-top: 20px;
+    width: 100%;
+    box-sizing: border-box;
+    height: 50px;
+    background-color: black;
+    border: 1px solid black;
+    border-radius: 8px;
+    justify-content: center;
+    align-items: center;
+    color: white;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    font-size: 18px;
+}

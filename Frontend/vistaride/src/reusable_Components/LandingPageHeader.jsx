@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import './LandingPageHeader.css'
+import { useNavigate } from 'react-router-dom'
 
 const GlobeIcon = () => (
     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -62,7 +63,7 @@ const LandingPageHeader = () => {
             document.body.style.overflow = prev
         }
     }, [menuOpen])
-
+    const navigate=useNavigate();
     return (
         <header className="TopHeaderLandingPage">
             {/* ===== Desktop left ===== */}
@@ -88,13 +89,17 @@ const LandingPageHeader = () => {
                 </button>
                 <button className="headerBtn">Help</button>
                 <button className="headerBtn">Log in</button>
-                <button className="headerBtn headerBtnWhite">Sign up</button>
+                <button className="headerBtn headerBtnWhite" onClick={()=>{
+                    navigate('/auth/signup')
+                }}>Sign up</button>
             </div>
 
             {/* ===== Mobile right ===== */}
             <div className="headerGroup headerMobile">
                 <button className="headerMobilePill headerMobilePillDark">Log in</button>
-                <button className="headerMobilePill headerMobilePillWhite">Sign up</button>
+                <button className="headerMobilePill headerMobilePillWhite" onClick={()=>{
+                    navigate('/auth/signup')
+                }}>Sign up</button>
                 <button
                     className="headerMenuBtn"
                     aria-label={menuOpen ? 'Close menu' : 'Open menu'}
