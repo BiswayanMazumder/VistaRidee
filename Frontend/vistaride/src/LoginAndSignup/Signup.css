@@ -4,6 +4,37 @@
     font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
 }
 
+.toploader {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 4px;
+    overflow: hidden;
+    z-index: 9999;
+    pointer-events: none;
+}
+
+.toploader::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    width: 40%;
+    background-color: #276EF1;
+    animation: toploadermove 1.2s ease-in-out infinite;
+}
+
+@keyframes toploadermove {
+    0% {
+        transform: translateX(-100%);
+    }
+    100% {
+        transform: translateX(250%);
+    }
+}
+
 .signupheader {
     width: 100vw;
     height: 80px;
@@ -38,18 +69,37 @@
     flex-direction: column;
 }
 
+.loginform {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+}
+
 .emailinputlogin {
     margin-top: 20px;
     width: 100%;
     box-sizing: border-box;
     height: 50px;
+    padding: 0 16px;
+    font-size: 16px;
     background-color: #ECECEC;
     border: 1px solid #ECECEC;
     border-radius: 5px;
     font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
     margin-right: 10px;
 }
-.confirmlogin{
+
+.emailinputlogin:focus {
+    outline: 2px solid black;
+    background-color: #F6F6F6;
+}
+
+.emailinputlogin:disabled {
+    opacity: 0.7;
+    cursor: not-allowed;
+}
+
+.confirmlogin {
     margin-top: 20px;
     width: 100%;
     box-sizing: border-box;
@@ -57,9 +107,241 @@
     background-color: black;
     border: 1px solid black;
     border-radius: 8px;
+    display: flex;
     justify-content: center;
     align-items: center;
     color: white;
     font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
     font-size: 18px;
+}
+
+.confirmlogin:hover {
+    cursor: pointer;
+}
+
+.confirmlogin:disabled {
+    cursor: not-allowed;
+    opacity: 0.85;
+}
+
+.btnspinner {
+    width: 22px;
+    height: 22px;
+    box-sizing: border-box;
+    border: 2px solid rgba(255, 255, 255, 0.3);
+    border-top-color: white;
+    border-radius: 50%;
+    animation: btnspin 0.8s linear infinite;
+}
+
+@keyframes btnspin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.loginerror {
+    margin-top: 14px;
+    font-size: 14px;
+    font-weight: 500;
+    color: #E11900;
+}
+
+.loginsuccess {
+    margin-top: 14px;
+    font-size: 14px;
+    font-weight: 500;
+    color: #05944F;
+}
+
+.otpcard {
+    width: 410px;
+    max-width: calc(100vw - 32px);
+    display: flex;
+    flex-direction: column;
+}
+
+.otpheading {
+    font-size: 25px;
+    font-weight: 600;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.otpboxes {
+    display: flex;
+    gap: 10px;
+    margin-top: 40px;
+}
+
+.otpbox {
+    width: 60px;
+    height: 54px;
+    box-sizing: border-box;
+    text-align: center;
+    font-size: 22px;
+    font-weight: 500;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    color: black;
+    background-color: #F3F3F3;
+    border: 1px solid #DADADA;
+    border-radius: 8px;
+    padding: 0;
+}
+
+.otpbox:focus {
+    outline: none;
+    background-color: white;
+    border: 2px solid black;
+}
+
+.otptip {
+    margin-top: 10px;
+    font-size: 14px;
+    font-weight: 400;
+    color: #545454;
+}
+
+.otpresend {
+    margin-top: 40px;
+    align-self: flex-start;
+    height: 45px;
+    padding: 0 15px;
+    border: none;
+    border-radius: 999px;
+    background-color: #EEEEEE;
+    color: black;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    font-size: 16px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.otpresend:disabled {
+    color: #8A8A8A;
+    cursor: not-allowed;
+}
+
+.otpactions {
+    margin-top: 78px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.otpback {
+    width: 65px;
+    height: 65px;
+    border: none;
+    border-radius: 50%;
+    background-color: #EEEEEE;
+    color: black;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    cursor: pointer;
+}
+
+.otpback:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+.otpnext {
+    min-width: 111px;
+    height: 65px;
+    padding: 0 20px;
+    border: none;
+    border-radius: 999px;
+    background-color: black;
+    color: white;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 8px;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    font-size: 16px;
+    font-weight: 500;
+    cursor: pointer;
+}
+
+.otpnext:disabled {
+    background-color: #EEEEEE;
+    color: #9A9A9A;
+    cursor: not-allowed;
+}
+
+.accountcard {
+    width: 410px;
+    max-width: calc(100vw - 32px);
+    display: flex;
+    flex-direction: column;
+}
+
+.accountsub {
+    margin-top: 6px;
+    font-size: 16px;
+    font-weight: 400;
+    color: #545454;
+    overflow-wrap: anywhere;
+}
+
+.accountform {
+    margin-top: 24px;
+    display: flex;
+    flex-direction: column;
+}
+
+.accountlabel {
+    margin-top: 18px;
+    font-size: 14px;
+    font-weight: 600;
+    color: black;
+}
+
+.accountinput {
+    margin-top: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    height: 50px;
+    padding: 0 16px;
+    font-size: 16px;
+    background-color: #ECECEC;
+    border: 1px solid #ECECEC;
+    border-radius: 5px;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+}
+
+.accountinput:focus {
+    outline: 2px solid black;
+    background-color: #F6F6F6;
+}
+
+.accountinput:disabled {
+    opacity: 0.7;
+    cursor: not-allowed;
+}
+
+.passwordwrap {
+    position: relative;
+    width: 100%;
+}
+
+.passwordinput {
+    padding-right: 72px;
+}
+
+.togglepw {
+    position: absolute;
+    top: 8px;
+    right: 6px;
+    height: 50px;
+    padding: 0 12px;
+    border: none;
+    background: transparent;
+    color: black;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
 }

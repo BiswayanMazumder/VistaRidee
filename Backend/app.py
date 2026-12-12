@@ -1,14 +1,21 @@
+import hashlib
+import hmac
 import ipaddress
 import logging
 import math
 import os
+import re
+import secrets
 import threading
 import time
 
+import psycopg2
 import requests
 from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
+from upstash_redis import Redis
+from werkzeug.security import generate_password_hash
 
 load_dotenv()
 
@@ -56,8 +63,24 @@ SEARCH_CACHE = {}
 PLACE_CACHE = {}
 IP_CACHE = {}
 
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+PHONE_RE = re.compile(r"^\+?[0-9\s\-]{7,15}$")
+OTP_TTL_SECONDS = int(os.getenv("OTP_TTL_SECONDS") or "300")
+OTP_RESEND_COOLDOWN = int(os.getenv("OTP_RESEND_COOLDOWN") or "30")
+OTP_EMAIL_TIMEOUT = 10
+OTP_REAL_MODE = (os.getenv("OTP_REAL_MODE") or "no").strip().lower() in ("yes", "true", "1", "on")
+SAMPLE_OTP = (os.getenv("SAMPLE_OTP") or "123456").strip()
+if not re.fullmatch(r"\d{6}", SAMPLE_OTP):
+    SAMPLE_OTP = "123456"
+OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS") or "5")
+SIGNUP_TOKEN_TTL = int(os.getenv("SIGNUP_TOKEN_TTL") or "600")
+USERNAME_RE = re.compile(r"^[a-z0-9_.]{3,20}$")
+NEON_AUTH_URL = (os.getenv("NEON_AUTH_URL") or "").rstrip("/")
+_schema_ready = False
+
 _rate_lock = threading.Lock()
 _last_nominatim_ts = 0.0
+_redis = None
 
 
 class ConfigError(Exception):
@@ -138,7 +161,6 @@ def build_viewbox(lat, lng, radius_km):
     max_lng = min(180.0, lng + lng_delta)
     min_lat = max(-90.0, lat - lat_delta)
     max_lat = min(90.0, lat + lat_delta)
-    # Nominatim viewbox order: left, top, right, bottom = min_lon, max_lat, max_lon, min_lat
     return f"{min_lng:.6f},{max_lat:.6f},{max_lng:.6f},{min_lat:.6f}"
 
 
@@ -183,6 +205,121 @@ def pick_float(node, *keys):
     return None
 
 
+def get_redis():
+    global _redis
+    if _redis is None:
+        url = os.getenv("UPSTASH_REDIS_REST_URL")
+        token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+        if not url or not token:
+            raise ConfigError("Upstash Redis is not configured.")
+        _redis = Redis(url=url, token=token)
+    return _redis
+
+
+def hash_otp(identifier, code):
+    secret = os.getenv("OTP_SECRET")
+    if not secret:
+        raise ConfigError("OTP_SECRET is not configured.")
+    return hmac.new(
+        secret.encode(), f"{identifier}:{code}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def send_otp_email(to_email, code):
+    api_key = os.getenv("RESEND_API_KEY")
+    sender = os.getenv("RESEND_FROM") or "Vistaride <onboarding@resend.dev>"
+    if not api_key:
+        raise ConfigError("RESEND_API_KEY is not configured.")
+    minutes = max(1, OTP_TTL_SECONDS // 60)
+    html = (
+        '<div style="font-family:Arial,sans-serif;max-width:420px;margin:0 auto;padding:24px">'
+        '<h2 style="margin:0 0 16px">Your Vistaride verification code</h2>'
+        f'<p style="font-size:32px;letter-spacing:8px;font-weight:700;margin:16px 0">{code}</p>'
+        f'<p style="color:#555">This code expires in {minutes} minutes. '
+        "If you did not request it, you can ignore this email.</p>"
+        "</div>"
+    )
+    res = requests.post(
+        "https://api.resend.com/emails",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "from": sender,
+            "to": [to_email],
+            "subject": f"{code} is your Vistaride verification code",
+            "html": html,
+        },
+        timeout=OTP_EMAIL_TIMEOUT,
+    )
+    log.debug("resend: status=%s body=%s", res.status_code, res.text[:300])
+    res.raise_for_status()
+
+def db_connect():
+    url = os.getenv("DATABASE_URL")
+    if not url:
+        raise ConfigError("DATABASE_URL is not configured.")
+    return psycopg2.connect(url, connect_timeout=10)
+
+
+def ensure_schema(conn):
+    global _schema_ready
+    if _schema_ready:
+        return
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_users (
+                id BIGSERIAL PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                neon_auth_id TEXT,
+                email_verified BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+    conn.commit()
+    _schema_ready = True
+
+
+def neon_auth_sign_up(email, password, username):
+    if not NEON_AUTH_URL:
+        return None
+    res = requests.post(
+        f"{NEON_AUTH_URL}/sign-up/email",
+        headers={
+            "Content-Type": "application/json",
+            "Origin": ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "http://localhost:5173",
+        },
+        json={"email": email, "password": password, "name": username},
+        timeout=OTP_EMAIL_TIMEOUT,
+    )
+    log.debug("neon-auth: status=%s body=%s", res.status_code, res.text[:300])
+    try:
+        body = res.json() or {}
+    except ValueError:
+        body = {}
+    if res.status_code in (400, 409, 422):
+        reason = str(body.get("message") or body.get("error") or "").strip()
+        code = str(body.get("code") or "").upper()
+        if "EXIST" in code or "already" in reason.lower():
+            raise ValueError("An account with this email already exists.")
+        raise ValueError(reason or "Your password or details were rejected. Try a different password.")
+    res.raise_for_status()
+    user = body.get("user") or {}
+    return str(user.get("id") or "") or None
+def email_exists(email):
+    conn = db_connect()
+    try:
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM app_users WHERE email = %s", (email,))
+            return cur.fetchone() is not None
+    finally:
+        conn.close()
 def nominatim_get(url, params, label):
     global _last_nominatim_ts
     headers = {
@@ -459,6 +596,188 @@ def health():
     return jsonify({"ok": True, "provider": "nominatim"})
 
 
+@app.post("/api/auth/send-otp")
+def send_otp():
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or "").strip().lower()
+    log.debug("send_otp: identifier=%r", identifier)
+
+    if not identifier or len(identifier) > 254:
+        return error("Enter your email address.")
+    if not EMAIL_RE.match(identifier):
+        if PHONE_RE.match(identifier):
+            return error("Phone sign-in is not available yet. Please use your email.")
+        return error("Enter a valid email address.")
+
+    cooldown_key = f"otp:cooldown:{identifier}"
+    code_key = f"otp:code:{identifier}"
+    attempts_key = f"otp:attempts:{identifier}"
+
+    try:
+        if email_exists(identifier):
+            return error("An account with this email already exists. Please log in instead.", 409)
+
+        r = get_redis()
+        acquired = r.set(cooldown_key, "1", ex=OTP_RESEND_COOLDOWN, nx=True)
+        if not acquired:
+            wait = r.ttl(cooldown_key)
+            wait = wait if isinstance(wait, int) and wait > 0 else OTP_RESEND_COOLDOWN
+            return error(f"Please wait {wait}s before requesting another code.", 429)
+
+        if OTP_REAL_MODE:
+            code = f"{secrets.randbelow(10 ** 6):06d}"
+        else:
+            code = SAMPLE_OTP
+        r.set(code_key, hash_otp(identifier, code), ex=OTP_TTL_SECONDS)
+        r.delete(attempts_key)
+
+        if OTP_REAL_MODE:
+            try:
+                send_otp_email(identifier, code)
+            except Exception:
+                r.delete(code_key, cooldown_key)
+                raise
+        else:
+            log.warning("send_otp: OTP_REAL_MODE is off, no email sent. Use sample OTP %s for %s", code, identifier)
+    except ConfigError as e:
+        log.exception("send_otp: configuration error")
+        return error(str(e), 500)
+    except psycopg2.OperationalError:
+        log.exception("send_otp: database connection failed")
+        return error("Could not reach the database right now. Please try again.", 503)
+    except requests.RequestException:
+        log.exception("send_otp: email provider failed")
+        return error("Could not send the code right now. Please try again.", 502)
+    except Exception:
+        log.exception("send_otp: unexpected failure")
+        return error("Something went wrong. Please try again.", 500)
+
+    return jsonify(
+        {
+            "ok": True,
+            "identifier": identifier,
+            "expires_in": OTP_TTL_SECONDS,
+            "resend_in": OTP_RESEND_COOLDOWN,
+        }
+    )
+
+@app.post("/api/auth/verify-otp")
+def verify_otp():
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or "").strip().lower()
+    code = str(data.get("code") or "").strip()
+
+    if not EMAIL_RE.match(identifier):
+        return error("Enter a valid email address.")
+    if not re.fullmatch(r"\d{6}", code):
+        return error("Enter the 6-digit code.")
+
+    code_key = f"otp:code:{identifier}"
+    attempts_key = f"otp:attempts:{identifier}"
+
+    try:
+        r = get_redis()
+        stored = r.get(code_key)
+        if not stored:
+            return error("That code has expired. Please request a new one.")
+
+        attempts = r.incr(attempts_key)
+        if attempts == 1:
+            r.expire(attempts_key, OTP_TTL_SECONDS)
+        if attempts > OTP_MAX_ATTEMPTS:
+            r.delete(code_key)
+            return error("Too many incorrect attempts. Please request a new code.", 429)
+
+        if not hmac.compare_digest(str(stored), hash_otp(identifier, code)):
+            return error("Incorrect code. Please try again.")
+
+        r.delete(code_key, attempts_key)
+        token = secrets.token_urlsafe(32)
+        r.set(f"signup:token:{token}", identifier, ex=SIGNUP_TOKEN_TTL)
+    except ConfigError as e:
+        log.exception("verify_otp: configuration error")
+        return error(str(e), 500)
+    except Exception:
+        log.exception("verify_otp: unexpected failure")
+        return error("Something went wrong. Please try again.", 500)
+
+    return jsonify({"ok": True, "identifier": identifier, "signup_token": token})
+
+
+@app.post("/api/auth/complete-signup")
+def complete_signup():
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or "").strip().lower()
+    token = str(data.get("signup_token") or "").strip()
+    username = str(data.get("username") or "").strip().lower()
+    password = str(data.get("password") or "")
+
+    if not identifier or not token:
+        return error("Your verification has expired. Please start again.", 401)
+    if not USERNAME_RE.match(username):
+        return error("Username must be 3-20 characters: letters, numbers, dot or underscore.")
+    if len(password) < 8:
+        return error("Password must be at least 8 characters.")
+    if len(password) > 128:
+        return error("Password is too long.")
+
+    token_key = f"signup:token:{token}"
+    conn = None
+    try:
+        r = get_redis()
+        stored = r.get(token_key)
+        if not stored or not hmac.compare_digest(str(stored), identifier):
+            return error("Your verification has expired. Please start again.", 401)
+
+        conn = db_connect()
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT email, username FROM app_users WHERE email = %s OR username = %s",
+                (identifier, username),
+            )
+            row = cur.fetchone()
+        if row:
+            if row[0] == identifier:
+                return error("An account with this email already exists.", 409)
+            return error("That username is already taken.", 409)
+
+        neon_id = neon_auth_sign_up(identifier, password, username)
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO app_users (email, username, password_hash, neon_auth_id)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id
+                """,
+                (identifier, username, generate_password_hash(password), neon_id),
+            )
+            user_id = cur.fetchone()[0]
+        conn.commit()
+        r.delete(token_key)
+    except ConfigError as e:
+        log.exception("complete_signup: configuration error")
+        return error(str(e), 500)
+    except psycopg2.errors.UniqueViolation:
+        if conn:
+            conn.rollback()
+        return error("That username or email is already in use.", 409)
+    except ValueError as e:
+        return error(str(e), 409)
+    except requests.RequestException:
+        log.exception("complete_signup: neon auth failed")
+        return error("Could not create your account right now. Please try again.", 502)
+    except Exception:
+        if conn:
+            conn.rollback()
+        log.exception("complete_signup: unexpected failure")
+        return error("Something went wrong. Please try again.", 500)
+    finally:
+        if conn:
+            conn.close()
+
+    return jsonify({"ok": True, "user": {"id": user_id, "email": identifier, "username": username}})
 @app.post("/api/location/reverse")
 def reverse_geocode():
     data = request.get_json(silent=True) or {}
