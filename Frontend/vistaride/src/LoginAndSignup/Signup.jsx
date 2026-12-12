@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import './Signup.css';
+import { API_BASE_URL } from '../Components/StateTransfer';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000'
+const API_BASE = API_BASE_URL
 const DEFAULT_OTP_LENGTH = 6
 
 const postJson = async (path, body) => {

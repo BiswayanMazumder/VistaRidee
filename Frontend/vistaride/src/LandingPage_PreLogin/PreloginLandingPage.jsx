@@ -3,10 +3,9 @@ import './PreloginLandingPage.css';
 import LandingPageHeader from '../reusable_Components/LandingPageHeader';
 import RequestRide_Section from '../reusable_Components/RequestRide_Section';
 import Morewwaystosevistaride from '../reusable_Components/Morewwaystosevistaride';
+import { API_BASE_URL } from '../Components/StateTransfer';
 
-const API =
-    (typeof process !== 'undefined' && process.env && process.env.REACT_APP_API_URL) ||
-    'http://localhost:5000';
+const API =API_BASE_URL
 
 const DEBUG = true;
 const FETCH_WAIT_MS = 12000;

@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react'
 import './LoginUser.css'
+import { useNavigate } from 'react-router-dom'
+import { API_BASE_URL } from '../Components/StateTransfer'
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000'
+const API_BASE = API_BASE_URL
 const DEFAULT_OTP_LENGTH = 6
 const DEVICE_KEY = 'vistaride_device_id'
 const SESSION_KEY = 'vistaride_session'
@@ -229,7 +231,7 @@ const LoginUser = () => {
     setDigits(Array.from({ length: otpLength }, (_, i) => pasted[i] || ''))
     inputRefs.current[Math.min(pasted.length, otpLength - 1)]?.focus()
   }
-
+  const navigate=useNavigate();
   return (
     <div className='dvvhjnvkdfm'>
       {loading && <div className="toploader" role="progressbar" aria-label="Please wait" />}
@@ -360,11 +362,7 @@ const LoginUser = () => {
           )}
 
           {step === 'done' && (
-            <div className="accountcard">
-              <div className="otpheading">Welcome back{user ? `, ${user.username}` : ''}!</div>
-              <div className="accountsub">You are now signed in{user ? ` as ${user.email}` : ''}.</div>
-              <div className="loginsuccess">Login successful.</div>
-            </div>
+            navigate('/go/home')
           )}
         </div>
       </div>

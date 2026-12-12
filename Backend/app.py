@@ -725,6 +725,9 @@ def load_challenge(r, token, email, ctx):
     if challenge.get("email") != email or challenge.get("device_key") != ctx["device_key"]:
         return None
     return challenge
+
+
+def nominatim_get(url, params, label):
     global _last_nominatim_ts
     headers = {
         "User-Agent": NOMINATIM_USER_AGENT,
