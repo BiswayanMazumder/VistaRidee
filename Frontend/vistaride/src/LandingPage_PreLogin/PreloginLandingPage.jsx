@@ -697,7 +697,7 @@ const PreloginLandingPage = () => {
 
                     <div className="hero-actions">
                         <button type="button" className="btn-white">See prices</button>
-                        <a href="/login" className="text-link">Log in to check your activity</a>
+                        <a href="/auth/login" className="text-link">Log in to check your activity</a>
                     </div>
                 </section>
 

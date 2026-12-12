@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import ipaddress
+import json
 import logging
 import math
 import os
@@ -10,12 +11,15 @@ import threading
 import time
 
 import psycopg2
+from psycopg2.extras import Json
 import requests
 from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from upstash_redis import Redis
-from werkzeug.security import generate_password_hash
+from datetime import datetime, timezone
+
+from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
 
@@ -77,6 +81,13 @@ SIGNUP_TOKEN_TTL = int(os.getenv("SIGNUP_TOKEN_TTL") or "600")
 USERNAME_RE = re.compile(r"^[a-z0-9_.]{3,20}$")
 NEON_AUTH_URL = (os.getenv("NEON_AUTH_URL") or "").rstrip("/")
 _schema_ready = False
+_login_schema_ready = False
+LOGIN_OTP_THRESHOLD = int(os.getenv("LOGIN_OTP_THRESHOLD") or "40")
+LOGIN_FORCE_OTP = (os.getenv("LOGIN_FORCE_OTP") or "no").strip().lower() in ("yes", "true", "1", "on")
+LOGIN_FAIL_LIMIT = int(os.getenv("LOGIN_FAIL_LIMIT") or "5")
+LOGIN_FAIL_WINDOW = int(os.getenv("LOGIN_FAIL_WINDOW") or "900")
+LOGIN_CHALLENGE_TTL = int(os.getenv("LOGIN_CHALLENGE_TTL") or "600")
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{8,64}$")
 
 _rate_lock = threading.Lock()
 _last_nominatim_ts = 0.0
@@ -320,7 +331,400 @@ def email_exists(email):
             return cur.fetchone() is not None
     finally:
         conn.close()
-def nominatim_get(url, params, label):
+
+class InvalidCredentials(Exception):
+    pass
+
+
+LOGIN_LOG_COLUMNS = (
+    "parent_log_id", "user_id", "identifier", "email", "username", "event", "status",
+    "auth_method", "risk_score", "risk_level", "risk_reasons", "otp_required", "otp_sent",
+    "otp_verified", "otp_attempts", "failure_reason", "neon_user_id", "session_issued",
+    "ip_address", "forwarded_for", "ip_is_public", "country", "country_code", "region",
+    "city", "latitude", "longitude", "device_id", "device_key", "device_known",
+    "new_device", "new_location", "user_agent", "browser", "os", "device_type",
+    "accept_language", "origin", "referer", "request_method", "request_path",
+    "request_id", "response_status", "duration_ms",
+)
+
+
+def ensure_login_schema(conn):
+    global _login_schema_ready
+    if _login_schema_ready:
+        return
+    ensure_schema(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_devices (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                device_key TEXT NOT NULL,
+                device_id TEXT,
+                user_agent TEXT,
+                browser TEXT,
+                os TEXT,
+                device_type TEXT,
+                first_ip TEXT,
+                last_ip TEXT,
+                last_country TEXT,
+                last_city TEXT,
+                login_count INTEGER NOT NULL DEFAULT 1,
+                first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, device_key)
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS login_logs (
+                id BIGSERIAL PRIMARY KEY,
+                parent_log_id BIGINT,
+                user_id BIGINT,
+                identifier TEXT,
+                email TEXT,
+                username TEXT,
+                event TEXT NOT NULL,
+                status TEXT NOT NULL,
+                auth_method TEXT,
+                risk_score INTEGER,
+                risk_level TEXT,
+                risk_reasons JSONB,
+                otp_required BOOLEAN,
+                otp_sent BOOLEAN,
+                otp_verified BOOLEAN,
+                otp_attempts INTEGER,
+                failure_reason TEXT,
+                neon_user_id TEXT,
+                session_issued BOOLEAN,
+                ip_address TEXT,
+                forwarded_for TEXT,
+                ip_is_public BOOLEAN,
+                country TEXT,
+                country_code TEXT,
+                region TEXT,
+                city TEXT,
+                latitude DOUBLE PRECISION,
+                longitude DOUBLE PRECISION,
+                device_id TEXT,
+                device_key TEXT,
+                device_known BOOLEAN,
+                new_device BOOLEAN,
+                new_location BOOLEAN,
+                user_agent TEXT,
+                browser TEXT,
+                os TEXT,
+                device_type TEXT,
+                accept_language TEXT,
+                origin TEXT,
+                referer TEXT,
+                request_method TEXT,
+                request_path TEXT,
+                request_id TEXT,
+                response_status INTEGER,
+                duration_ms INTEGER,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_login_logs_user ON login_logs (user_id, created_at DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_login_logs_status ON login_logs (user_id, status, created_at DESC)")
+    conn.commit()
+    _login_schema_ready = True
+
+
+def parse_user_agent(ua):
+    s = ua or ""
+    if "Edg/" in s or "Edge/" in s:
+        browser = "Edge"
+    elif "OPR/" in s or "Opera" in s:
+        browser = "Opera"
+    elif "Firefox/" in s or "FxiOS" in s:
+        browser = "Firefox"
+    elif "Chrome/" in s or "CriOS" in s:
+        browser = "Chrome"
+    elif "Safari/" in s:
+        browser = "Safari"
+    else:
+        browser = "Unknown"
+    if "Windows" in s:
+        os_name = "Windows"
+    elif "Android" in s:
+        os_name = "Android"
+    elif "iPhone" in s or "iPad" in s or "iPod" in s:
+        os_name = "iOS"
+    elif "Mac OS X" in s or "Macintosh" in s:
+        os_name = "macOS"
+    elif "Linux" in s:
+        os_name = "Linux"
+    else:
+        os_name = "Unknown"
+    if "iPad" in s or "Tablet" in s or ("Android" in s and "Mobi" not in s):
+        device_type = "tablet"
+    elif "Mobi" in s or "iPhone" in s or "Android" in s:
+        device_type = "mobile"
+    else:
+        device_type = "desktop"
+    return browser, os_name, device_type
+
+
+def clean_device_id(value):
+    value = str(value or "").strip()
+    return value if DEVICE_ID_RE.match(value) else ""
+
+
+def mask_email(email):
+    name, _, domain = email.partition("@")
+    return f"{name[:1]}***@{domain}"
+
+
+def build_login_context(device_id):
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    raw_ip = forwarded.split(",")[0].strip() if forwarded else (request.remote_addr or "")
+    try:
+        is_public = ipaddress.ip_address(raw_ip).is_global
+    except ValueError:
+        is_public = False
+    ua = (request.headers.get("User-Agent") or "")[:512]
+    lang = (request.headers.get("Accept-Language") or "")[:128]
+    browser, os_name, device_type = parse_user_agent(ua)
+    seed = device_id or f"{ua}|{lang}"
+    geo = resolve_ip_location() or {}
+    return {
+        "ip_address": raw_ip,
+        "forwarded_for": forwarded[:512],
+        "ip_is_public": is_public,
+        "country": geo.get("country", ""),
+        "country_code": geo.get("country_code", ""),
+        "region": geo.get("state", ""),
+        "city": geo.get("city", ""),
+        "latitude": geo.get("lat"),
+        "longitude": geo.get("lng"),
+        "device_id": device_id,
+        "device_key": hashlib.sha256(seed.encode()).hexdigest(),
+        "user_agent": ua,
+        "browser": browser,
+        "os": os_name,
+        "device_type": device_type,
+        "accept_language": lang,
+        "origin": (request.headers.get("Origin") or "")[:255],
+        "referer": (request.headers.get("Referer") or "")[:512],
+        "request_method": request.method,
+        "request_path": request.path,
+        "request_id": secrets.token_hex(8),
+    }
+
+
+def write_login_log(conn, ctx, **fields):
+    row = {**ctx, **fields}
+    row.setdefault("duration_ms", int((time.time() - getattr(g, "started", time.time())) * 1000))
+    if row.get("risk_reasons") is not None:
+        row["risk_reasons"] = Json(row["risk_reasons"])
+    cols = [c for c in LOGIN_LOG_COLUMNS if c in row]
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO login_logs ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))}) RETURNING id",
+                [row[c] for c in cols],
+            )
+            log_id = cur.fetchone()[0]
+        conn.commit()
+        return log_id
+    except Exception:
+        conn.rollback()
+        log.exception("login_log: failed to write")
+        return None
+
+
+def find_login_user(conn, identifier):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, email, username, password_hash FROM app_users WHERE email = %s OR username = %s LIMIT 1",
+            (identifier, identifier),
+        )
+        row = cur.fetchone()
+    if not row:
+        return None
+    return {"id": row[0], "email": row[1], "username": row[2], "password_hash": row[3]}
+
+
+def assess_login_risk(conn, user_id, ctx):
+    score = 0
+    reasons = []
+    now = datetime.now(timezone.utc)
+    geo_known = bool(ctx["country_code"])
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM user_devices WHERE user_id = %s AND device_key = %s",
+            (user_id, ctx["device_key"]),
+        )
+        device_known = cur.fetchone() is not None
+        cur.execute(
+            """
+            SELECT COUNT(*),
+                   COUNT(*) FILTER (WHERE ip_address = %s),
+                   COUNT(*) FILTER (WHERE country_code = %s),
+                   COUNT(*) FILTER (WHERE country_code = %s AND city = %s),
+                   MAX(created_at)
+            FROM login_logs WHERE user_id = %s AND status = 'success'
+            """,
+            (ctx["ip_address"], ctx["country_code"], ctx["country_code"], ctx["city"], user_id),
+        )
+        total, same_ip, same_country, same_city, last_at = cur.fetchone()
+        cur.execute(
+            """
+            SELECT latitude, longitude, created_at FROM login_logs
+            WHERE user_id = %s AND status = 'success' AND latitude IS NOT NULL
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (user_id,),
+        )
+        last_geo = cur.fetchone()
+        cur.execute(
+            """
+            SELECT COUNT(*) FROM login_logs
+            WHERE user_id = %s AND status = 'failed' AND created_at > NOW() - INTERVAL '1 hour'
+            """,
+            (user_id,),
+        )
+        recent_failures = cur.fetchone()[0]
+
+    new_location = False
+    if total == 0:
+        score += 100
+        reasons.append("first_login")
+    if not device_known:
+        score += 40
+        reasons.append("new_device")
+    if geo_known:
+        if total > 0 and same_country == 0:
+            score += 40
+            reasons.append("new_country")
+            new_location = True
+        elif total > 0 and same_city == 0:
+            score += 15
+            reasons.append("new_city")
+            new_location = True
+        if total > 0 and same_ip == 0:
+            score += 10
+            reasons.append("new_ip")
+    else:
+        score += 10
+        reasons.append("location_unknown")
+    if last_geo and ctx["latitude"] is not None and ctx["longitude"] is not None:
+        km = haversine_km(last_geo[0], last_geo[1], ctx["latitude"], ctx["longitude"])
+        hours = max((now - last_geo[2]).total_seconds() / 3600, 0.01)
+        if km > 300 and km / hours > 900:
+            score += 60
+            reasons.append("impossible_travel")
+            new_location = True
+    if recent_failures >= 3:
+        score += 30
+        reasons.append("repeated_failures")
+    if last_at and (now - last_at).days > 30:
+        score += 20
+        reasons.append("dormant_account")
+    if LOGIN_FORCE_OTP:
+        score = max(score, LOGIN_OTP_THRESHOLD)
+        reasons.append("policy_forced")
+
+    if score >= 70:
+        level = "high"
+    elif score >= LOGIN_OTP_THRESHOLD:
+        level = "medium"
+    else:
+        level = "low"
+    return {
+        "score": score,
+        "level": level,
+        "reasons": reasons,
+        "otp_required": score >= LOGIN_OTP_THRESHOLD,
+        "device_known": device_known,
+        "new_device": not device_known,
+        "new_location": new_location,
+    }
+
+
+def record_device(conn, user_id, ctx):
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO user_devices
+                    (user_id, device_key, device_id, user_agent, browser, os, device_type,
+                     first_ip, last_ip, last_country, last_city)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, device_key) DO UPDATE SET
+                    last_seen = NOW(),
+                    login_count = user_devices.login_count + 1,
+                    last_ip = EXCLUDED.last_ip,
+                    last_country = EXCLUDED.last_country,
+                    last_city = EXCLUDED.last_city
+                """,
+                (
+                    user_id, ctx["device_key"], ctx["device_id"], ctx["user_agent"],
+                    ctx["browser"], ctx["os"], ctx["device_type"], ctx["ip_address"],
+                    ctx["ip_address"], ctx["country"], ctx["city"],
+                ),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        log.exception("record_device: failed")
+
+
+def neon_auth_sign_in(email, password):
+    if not NEON_AUTH_URL:
+        return {"token": None, "user_id": None}
+    res = requests.post(
+        f"{NEON_AUTH_URL}/sign-in/email",
+        headers={
+            "Content-Type": "application/json",
+            "Origin": ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "http://localhost:5173",
+        },
+        json={"email": email, "password": password},
+        timeout=OTP_EMAIL_TIMEOUT,
+    )
+    log.debug("neon-auth sign-in: status=%s body=%s", res.status_code, res.text[:300])
+    if res.status_code in (400, 401, 403, 404, 422):
+        raise InvalidCredentials("Incorrect email or password.")
+    res.raise_for_status()
+    try:
+        body = res.json() or {}
+    except ValueError:
+        body = {}
+    user = body.get("user") or {}
+    token = body.get("token") or res.headers.get("set-auth-token")
+    return {"token": token, "user_id": str(user.get("id") or "") or None}
+
+
+def issue_login_otp(r, email):
+    code_key = f"login:otp:code:{email}"
+    attempts_key = f"login:otp:attempts:{email}"
+    code = f"{secrets.randbelow(10 ** 6):06d}" if OTP_REAL_MODE else SAMPLE_OTP
+    r.set(code_key, hash_otp(f"login:{email}", code), ex=OTP_TTL_SECONDS)
+    r.delete(attempts_key)
+    if OTP_REAL_MODE:
+        try:
+            send_otp_email(email, code)
+        except Exception:
+            r.delete(code_key)
+            raise
+    else:
+        log.warning("login otp: OTP_REAL_MODE is off, no email sent. Use sample OTP %s for %s", code, email)
+
+
+def load_challenge(r, token, email, ctx):
+    if not token:
+        return None
+    raw = r.get(f"login:challenge:{token}")
+    if not raw:
+        return None
+    challenge = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if challenge.get("email") != email or challenge.get("device_key") != ctx["device_key"]:
+        return None
+    return challenge
     global _last_nominatim_ts
     headers = {
         "User-Agent": NOMINATIM_USER_AGENT,
@@ -778,6 +1182,312 @@ def complete_signup():
             conn.close()
 
     return jsonify({"ok": True, "user": {"id": user_id, "email": identifier, "username": username}})
+def login_success_payload(user, neon):
+    return {
+        "ok": True,
+        "otp_required": False,
+        "user": {"id": user["id"], "email": user["email"], "username": user["username"]},
+        "session_token": neon.get("token"),
+    }
+
+
+@app.post("/api/auth/login")
+def login():
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or "").strip().lower()
+    password = str(data.get("password") or "")
+    device_id = clean_device_id(data.get("device_id"))
+
+    if not identifier or len(identifier) > 254:
+        return error("Enter your email or username.")
+    if not password or len(password) > 128:
+        return error("Enter your password.")
+
+    ctx = build_login_context(device_id)
+    fail_key = f"login:fail:{identifier}"
+    conn = None
+    try:
+        r = get_redis()
+        conn = db_connect()
+        ensure_login_schema(conn)
+
+        fails = r.get(fail_key)
+        if fails and int(fails) >= LOGIN_FAIL_LIMIT:
+            write_login_log(
+                conn, ctx, identifier=identifier, event="login_attempt", status="blocked",
+                failure_reason="too_many_attempts", response_status=429,
+            )
+            return error("Too many failed attempts. Please try again in a few minutes.", 429)
+
+        user = find_login_user(conn, identifier)
+        if not user or not check_password_hash(user["password_hash"], password):
+            count = r.incr(fail_key)
+            if count == 1:
+                r.expire(fail_key, LOGIN_FAIL_WINDOW)
+            write_login_log(
+                conn, ctx, identifier=identifier,
+                user_id=user["id"] if user else None,
+                email=user["email"] if user else None,
+                username=user["username"] if user else None,
+                event="login_attempt", status="failed", auth_method="password",
+                failure_reason="wrong_password" if user else "unknown_user", response_status=401,
+            )
+            return error("Incorrect email, username or password.", 401)
+
+        risk = assess_login_risk(conn, user["id"], ctx)
+        base = {
+            "identifier": identifier,
+            "user_id": user["id"],
+            "email": user["email"],
+            "username": user["username"],
+            "risk_score": risk["score"],
+            "risk_level": risk["level"],
+            "risk_reasons": risk["reasons"],
+            "otp_required": risk["otp_required"],
+            "device_known": risk["device_known"],
+            "new_device": risk["new_device"],
+            "new_location": risk["new_location"],
+        }
+
+        if risk["otp_required"]:
+            cooldown_key = f"login:otp:cooldown:{user['email']}"
+            if not r.set(cooldown_key, "1", ex=OTP_RESEND_COOLDOWN, nx=True):
+                wait = r.ttl(cooldown_key)
+                wait = wait if isinstance(wait, int) and wait > 0 else OTP_RESEND_COOLDOWN
+                return error(f"Please wait {wait}s before requesting another code.", 429)
+            try:
+                issue_login_otp(r, user["email"])
+            except Exception:
+                r.delete(cooldown_key)
+                raise
+            log_id = write_login_log(
+                conn, ctx, **base, event="login_attempt", status="otp_sent",
+                auth_method="password+otp", otp_sent=True, otp_verified=False, response_status=200,
+            )
+            token = secrets.token_urlsafe(32)
+            r.set(
+                f"login:challenge:{token}",
+                json.dumps(
+                    {
+                        "email": user["email"],
+                        "device_key": ctx["device_key"],
+                        "risk": risk,
+                        "log_id": log_id,
+                    }
+                ),
+                ex=LOGIN_CHALLENGE_TTL,
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "otp_required": True,
+                    "challenge_token": token,
+                    "identifier": user["email"],
+                    "masked_email": mask_email(user["email"]),
+                    "length": 6,
+                    "expires_in": OTP_TTL_SECONDS,
+                    "resend_in": OTP_RESEND_COOLDOWN,
+                }
+            )
+
+        try:
+            neon = neon_auth_sign_in(user["email"], password)
+        except InvalidCredentials:
+            count = r.incr(fail_key)
+            if count == 1:
+                r.expire(fail_key, LOGIN_FAIL_WINDOW)
+            write_login_log(
+                conn, ctx, **base, event="login_attempt", status="failed", auth_method="password",
+                otp_sent=False, failure_reason="neon_rejected", response_status=401,
+            )
+            return error("Incorrect email, username or password.", 401)
+
+        r.delete(fail_key)
+        record_device(conn, user["id"], ctx)
+        write_login_log(
+            conn, ctx, **base, event="login_attempt", status="success", auth_method="password",
+            otp_sent=False, neon_user_id=neon.get("user_id"),
+            session_issued=bool(neon.get("token")), response_status=200,
+        )
+        return jsonify(login_success_payload(user, neon))
+    except ConfigError as e:
+        log.exception("login: configuration error")
+        return error(str(e), 500)
+    except psycopg2.OperationalError:
+        log.exception("login: database connection failed")
+        return error("Could not reach the database right now. Please try again.", 503)
+    except requests.RequestException:
+        log.exception("login: upstream service failed")
+        return error("Could not sign you in right now. Please try again.", 502)
+    except Exception:
+        log.exception("login: unexpected failure")
+        return error("Something went wrong. Please try again.", 500)
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.post("/api/auth/login/resend-otp")
+def login_resend_otp():
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or "").strip().lower()
+    token = str(data.get("challenge_token") or "").strip()
+    ctx = build_login_context(clean_device_id(data.get("device_id")))
+    conn = None
+    try:
+        r = get_redis()
+        challenge = load_challenge(r, token, identifier, ctx)
+        if not challenge:
+            return error("Your login session has expired. Please sign in again.", 401)
+
+        cooldown_key = f"login:otp:cooldown:{identifier}"
+        if not r.set(cooldown_key, "1", ex=OTP_RESEND_COOLDOWN, nx=True):
+            wait = r.ttl(cooldown_key)
+            wait = wait if isinstance(wait, int) and wait > 0 else OTP_RESEND_COOLDOWN
+            return error(f"Please wait {wait}s before requesting another code.", 429)
+        try:
+            issue_login_otp(r, identifier)
+        except Exception:
+            r.delete(cooldown_key)
+            raise
+
+        conn = db_connect()
+        ensure_login_schema(conn)
+        risk = challenge.get("risk") or {}
+        write_login_log(
+            conn, ctx, parent_log_id=challenge.get("log_id"), identifier=identifier, email=identifier,
+            event="otp_resend", status="otp_sent", auth_method="password+otp",
+            risk_score=risk.get("score"), risk_level=risk.get("level"),
+            risk_reasons=risk.get("reasons"), otp_required=True, otp_sent=True, response_status=200,
+        )
+    except ConfigError as e:
+        log.exception("login_resend_otp: configuration error")
+        return error(str(e), 500)
+    except requests.RequestException:
+        log.exception("login_resend_otp: email provider failed")
+        return error("Could not send the code right now. Please try again.", 502)
+    except Exception:
+        log.exception("login_resend_otp: unexpected failure")
+        return error("Something went wrong. Please try again.", 500)
+    finally:
+        if conn:
+            conn.close()
+
+    return jsonify({"ok": True, "length": 6, "expires_in": OTP_TTL_SECONDS, "resend_in": OTP_RESEND_COOLDOWN})
+
+
+@app.post("/api/auth/login/verify-otp")
+def login_verify_otp():
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get("identifier") or "").strip().lower()
+    code = str(data.get("code") or "").strip()
+    token = str(data.get("challenge_token") or "").strip()
+    password = str(data.get("password") or "")
+    device_id = clean_device_id(data.get("device_id"))
+
+    if not EMAIL_RE.match(identifier):
+        return error("Enter a valid email address.")
+    if not re.fullmatch(r"\d{6}", code):
+        return error("Enter the 6-digit code.")
+    if not password or len(password) > 128:
+        return error("Enter your password.")
+
+    ctx = build_login_context(device_id)
+    code_key = f"login:otp:code:{identifier}"
+    attempts_key = f"login:otp:attempts:{identifier}"
+    conn = None
+    try:
+        r = get_redis()
+        conn = db_connect()
+        ensure_login_schema(conn)
+
+        challenge = load_challenge(r, token, identifier, ctx)
+        if not challenge:
+            return error("Your login session has expired. Please sign in again.", 401)
+
+        risk = challenge.get("risk") or {}
+        user = find_login_user(conn, identifier)
+        base = {
+            "parent_log_id": challenge.get("log_id"),
+            "identifier": identifier,
+            "user_id": user["id"] if user else None,
+            "email": identifier,
+            "username": user["username"] if user else None,
+            "risk_score": risk.get("score"),
+            "risk_level": risk.get("level"),
+            "risk_reasons": risk.get("reasons"),
+            "otp_required": True,
+            "device_known": risk.get("device_known"),
+            "new_device": risk.get("new_device"),
+            "new_location": risk.get("new_location"),
+            "auth_method": "password+otp",
+        }
+
+        stored = r.get(code_key)
+        if not stored:
+            write_login_log(
+                conn, ctx, **base, event="otp_verify", status="failed", otp_verified=False,
+                failure_reason="otp_expired", response_status=400,
+            )
+            return error("That code has expired. Please request a new one.")
+
+        attempts = r.incr(attempts_key)
+        if attempts == 1:
+            r.expire(attempts_key, OTP_TTL_SECONDS)
+        if attempts > OTP_MAX_ATTEMPTS:
+            r.delete(code_key, f"login:challenge:{token}")
+            write_login_log(
+                conn, ctx, **base, event="otp_verify", status="blocked", otp_verified=False,
+                otp_attempts=attempts, failure_reason="too_many_otp_attempts", response_status=429,
+            )
+            return error("Too many incorrect attempts. Please sign in again.", 429)
+
+        if not hmac.compare_digest(str(stored), hash_otp(f"login:{identifier}", code)):
+            write_login_log(
+                conn, ctx, **base, event="otp_verify", status="failed", otp_verified=False,
+                otp_attempts=attempts, failure_reason="otp_incorrect", response_status=400,
+            )
+            return error("Incorrect code. Please try again.")
+
+        if not user or not check_password_hash(user["password_hash"], password):
+            write_login_log(
+                conn, ctx, **base, event="otp_verify", status="failed", otp_verified=True,
+                otp_attempts=attempts, failure_reason="wrong_password", response_status=401,
+            )
+            return error("Incorrect email, username or password.", 401)
+
+        try:
+            neon = neon_auth_sign_in(identifier, password)
+        except InvalidCredentials:
+            write_login_log(
+                conn, ctx, **base, event="otp_verify", status="failed", otp_verified=True,
+                otp_attempts=attempts, failure_reason="neon_rejected", response_status=401,
+            )
+            return error("Incorrect email, username or password.", 401)
+
+        r.delete(code_key, attempts_key, f"login:challenge:{token}", f"login:fail:{identifier}")
+        record_device(conn, user["id"], ctx)
+        write_login_log(
+            conn, ctx, **base, event="otp_verify", status="success", otp_sent=True,
+            otp_verified=True, otp_attempts=attempts, neon_user_id=neon.get("user_id"),
+            session_issued=bool(neon.get("token")), response_status=200,
+        )
+        return jsonify(login_success_payload(user, neon))
+    except ConfigError as e:
+        log.exception("login_verify_otp: configuration error")
+        return error(str(e), 500)
+    except psycopg2.OperationalError:
+        log.exception("login_verify_otp: database connection failed")
+        return error("Could not reach the database right now. Please try again.", 503)
+    except requests.RequestException:
+        log.exception("login_verify_otp: upstream service failed")
+        return error("Could not sign you in right now. Please try again.", 502)
+    except Exception:
+        log.exception("login_verify_otp: unexpected failure")
+        return error("Something went wrong. Please try again.", 500)
+    finally:
+        if conn:
+            conn.close()
 @app.post("/api/location/reverse")
 def reverse_geocode():
     data = request.get_json(silent=True) or {}

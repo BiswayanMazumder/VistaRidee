@@ -43,7 +43,7 @@ const SignupUser = () => {
   const complete = code.length === otpLength
 
   useEffect(() => {
-    document.title = 'Sign up or Log in with Uber'
+    document.title = 'Sign up with Vistaride'
   }, [])
 
   useEffect(() => {

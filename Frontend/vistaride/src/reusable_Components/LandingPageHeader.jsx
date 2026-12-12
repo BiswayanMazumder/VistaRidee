@@ -88,7 +88,9 @@ const LandingPageHeader = () => {
                     EN
                 </button>
                 <button className="headerBtn">Help</button>
-                <button className="headerBtn">Log in</button>
+                <button className="headerBtn" onClick={()=>{
+                    navigate('/auth/login')
+                }}>Log in</button>
                 <button className="headerBtn headerBtnWhite" onClick={()=>{
                     navigate('/auth/signup')
                 }}>Sign up</button>
