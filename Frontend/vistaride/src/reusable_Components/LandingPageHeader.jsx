@@ -98,7 +98,9 @@ const LandingPageHeader = () => {
 
             {/* ===== Mobile right ===== */}
             <div className="headerGroup headerMobile">
-                <button className="headerMobilePill headerMobilePillDark">Log in</button>
+                <button className="headerMobilePill headerMobilePillDark" onClick={()=>{
+                    navigate('/auth/login')
+                }}>Log in</button>
                 <button className="headerMobilePill headerMobilePillWhite" onClick={()=>{
                     navigate('/auth/signup')
                 }}>Sign up</button>
