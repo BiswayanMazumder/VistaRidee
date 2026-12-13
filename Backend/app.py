@@ -1034,7 +1034,7 @@ def session_required(fn):
         auth = request.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if not token:
-            return error("Missing session token.", 401)
+            return error("Please login.", 401)
         try:
             raw = get_redis().get(session_key(token))
         except ConfigError as e:
