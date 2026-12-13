@@ -3,7 +3,7 @@ import './BookingPage.css'
 import BookingPageHeader from './BookingPageHeader'
 import { API_BASE_URL, apiGet, apiPost, apiRequest, getSession } from '../Components/StateTransfer'
 import { useNavigate } from 'react-router-dom'
-import Driver_LandingPage from '../Driver_Page/Driver_LandingPage'
+import Driver_OBD_Page from '../Driver_Page/Driver_OBD_Page'
 
 const API_KEY = process.env.REACT_APP_GOOGLE_MAPS_API_KEY
 
@@ -639,7 +639,7 @@ const BookingPage = () => {
           </div>
         </div>
       </div>
-    </>) : <Driver_LandingPage />
+    </>) : <Driver_OBD_Page />
     
   )
 }

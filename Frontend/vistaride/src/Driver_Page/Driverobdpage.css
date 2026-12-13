@@ -1,0 +1,40 @@
+.driverobdheaderstrip{
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    width: calc(100vw-(2%));
+    height: 70px;
+    background-color: black;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    color: white;
+    padding-left: 2%;
+    font-size: 20px;
+}
+.user_type{
+    width: fit-content;
+    height: 10px;
+    justify-content: center;
+    align-items: center;
+    display: flex;
+    flex-direction: row;
+    padding-left: 2%;
+}
+.user_type_grey_box{
+    margin-left: 20px;
+    display: flex;
+    font-size: 15px;
+    height: fit-content;
+    width: fit-content;
+    background-color: #323232;
+    color: white;
+    padding-left: 10px;
+    padding-right:10px;
+    padding-top:5px;
+    padding-bottom:5px;
+    border-radius: 5px;
+}
+#logoutdriverobd:hover{
+    cursor: pointer;
+}
