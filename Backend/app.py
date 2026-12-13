@@ -86,6 +86,8 @@ if not re.fullmatch(r"\d{6}", SAMPLE_OTP):
 OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS") or "5")
 SIGNUP_TOKEN_TTL = int(os.getenv("SIGNUP_TOKEN_TTL") or "600")
 USERNAME_RE = re.compile(r"^[a-z0-9_.]{3,20}$")
+DEFAULT_USER_TYPE = "rider"
+ALLOWED_SIGNUP_USER_TYPES = {"rider", "driver"}
 NEON_AUTH_URL = (os.getenv("NEON_AUTH_URL") or "").rstrip("/")
 _schema_ready = False
 _login_schema_ready = False
@@ -295,6 +297,7 @@ def ensure_schema(conn):
                 password_hash TEXT NOT NULL,
                 neon_auth_id TEXT,
                 email_verified BOOLEAN NOT NULL DEFAULT TRUE,
+                user_type TEXT NOT NULL DEFAULT 'rider',
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
             """
@@ -547,13 +550,13 @@ def write_login_log(conn, ctx, **fields):
 def find_login_user(conn, identifier):
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT id, email, username, password_hash FROM app_users WHERE email = %s OR username = %s LIMIT 1",
+                "SELECT id, email, username, password_hash, user_type FROM app_users WHERE email = %s OR username = %s LIMIT 1",
             (identifier, identifier),
         )
         row = cur.fetchone()
     if not row:
         return None
-    return {"id": row[0], "email": row[1], "username": row[2], "password_hash": row[3]}
+    return {"id": row[0], "email": row[1], "username": row[2], "password_hash": row[3], "user_type": row[4]}
 
 
 def assess_login_risk(conn, user_id, ctx):
@@ -1019,6 +1022,7 @@ def create_session(r, user, neon):
             {
                 "user_id": user["id"],
                 "email": user["email"],
+                "user_type": user.get("user_type", "rider"),
                 "username": user["username"],
                 "neon_token": neon.get("token"),
             }
@@ -2089,6 +2093,7 @@ def complete_signup():
     token = str(data.get("signup_token") or "").strip()
     username = str(data.get("username") or "").strip().lower()
     password = str(data.get("password") or "")
+    user_type = str(data.get("user_type") or DEFAULT_USER_TYPE).strip().lower()
 
     if not identifier or not token:
         return error("Your verification has expired. Please start again.", 401)
@@ -2098,6 +2103,8 @@ def complete_signup():
         return error("Password must be at least 8 characters.")
     if len(password) > 128:
         return error("Password is too long.")
+    if user_type not in ALLOWED_SIGNUP_USER_TYPES:
+        return error("Invalid account type.")
 
     token_key = f"signup:token:{token}"
     conn = None
@@ -2125,11 +2132,11 @@ def complete_signup():
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO app_users (email, username, password_hash, neon_auth_id)
-                VALUES (%s, %s, %s, %s)
+                INSERT INTO app_users (email, username, password_hash, neon_auth_id, user_type)
+                VALUES (%s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (identifier, username, generate_password_hash(password), neon_id),
+                (identifier, username, generate_password_hash(password), neon_id, user_type),
             )
             user_id = cur.fetchone()[0]
         conn.commit()
@@ -2155,12 +2162,15 @@ def complete_signup():
         if conn:
             conn.close()
 
-    return jsonify({"ok": True, "user": {"id": user_id, "email": identifier, "username": username}})
+    return jsonify({
+        "ok": True,
+        "user": {"id": user_id, "email": identifier, "username": username, "user_type": user_type},
+    })
 def login_success_payload(r, user, neon):
     return {
         "ok": True,
         "otp_required": False,
-        "user": {"id": user["id"], "email": user["email"], "username": user["username"]},
+        "user": {"id": user["id"], "email": user["email"], "username": user["username"], "user_type": user.get("user_type", "rider")},
         "session_token": create_session(r, user, neon),
     }
 
@@ -2608,6 +2618,7 @@ def auth_profile():
             "ok": True,
             "name": str(data.get("username") or "").strip(),
             "email": str(data.get("email") or "").strip(),
+            "user_type": data.get("user_type", "rider"),
             "image": image,
         }
     )

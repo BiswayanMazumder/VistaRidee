@@ -66,11 +66,12 @@ const LandingPageHeader = () => {
     const navigate=useNavigate();
     return (
         <header className="TopHeaderLandingPage">
-            {/* ===== Desktop left ===== */}
             <div className="headerGroup headerDesktop">
                 <span className="headerLogo">Vistaride</span>
                 {NAV_LINKS.map((link) => (
-                    <button key={link} className="headerBtn">{link}</button>
+                    <button key={link} className="headerBtn" onClick={()=>{
+                    link=='Ride'?navigate('/auth/login'):link=='Drive'?navigate('/auth/login'):<></>
+                }}>{link}</button>
                 ))}
                 <button className="headerBtn">
                     About

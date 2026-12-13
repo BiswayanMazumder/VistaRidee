@@ -22,8 +22,10 @@ const BookingPageHeader = () => {
           name: data.name || prev.name,
           email: data.email || prev.email,
           image: data.image || '',
+          user_type: data.user_type||'',
         }))
         setImageFailed(false)
+        // console.log('profile response:', data.user_type)
       })
       .catch(() => {})
     return () => controller.abort()

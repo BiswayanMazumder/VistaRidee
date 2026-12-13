@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
 import './BookingPage.css'
 import BookingPageHeader from './BookingPageHeader'
-import { API_BASE_URL, apiGet, apiPost } from '../Components/StateTransfer'
+import { API_BASE_URL, apiGet, apiPost, apiRequest, getSession } from '../Components/StateTransfer'
+import { useNavigate } from 'react-router-dom'
+import Driver_LandingPage from '../Driver_Page/Driver_LandingPage'
 
 const API_KEY = process.env.REACT_APP_GOOGLE_MAPS_API_KEY
 
@@ -255,7 +257,7 @@ const BookingPage = () => {
   const [requested, setRequested] = useState(false)
   const [mapReady, setMapReady] = useState(false)
   const [userLoc, setUserLoc] = useState(null)
-
+  const navigate = useNavigate();
   useEffect(() => {
     document.title = 'Request a ride with Vistaride'
   }, [])
@@ -508,122 +510,137 @@ const BookingPage = () => {
 
   const selected = rides.find((r) => r.id === selectedId)
   const hasRides = rides.length > 0
+  const [profile, setProfile] = useState('');
+  useEffect(() => {
+    if (!getSession()) return undefined
+    const controller = new AbortController()
+    apiRequest('/api/auth/profile', { signal: controller.signal })
+      .then((data) => {
+        console.log('profile response:', data.user_type)
+        setProfile(data.user_type);
+      })
+      .catch(() => { })
+    return () => controller.abort()
+  }, [])
 
   return (
-    <div>
-      <BookingPageHeader />
-      <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
-        <div className="vr-panel">
-          <div className="vr-mobile-top">
-            <button onClick={() => window.history.back()} aria-label="Back">
+      profile== 'rider' ? (<>
+      <div>
+        <BookingPageHeader />
+        <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
+          <div className="vr-panel">
+            <div className="vr-mobile-top">
+              <button onClick={() => window.history.back()} aria-label="Back">
+                <BackArrow />
+              </button>
+              <span>Plan your ride</span>
+            </div>
+            <h2 className="vr-title">Get a ride</h2>
+            <Chips />
+            <PlaceInput
+              value={pickupText}
+              onChange={(t) => {
+                setPickupText(t)
+                setPickup(null)
+              }}
+              onSelect={setPickup}
+              placeholder="Pickup location"
+              iconClass="vr-dot"
+              bias={userLoc}
+            />
+            <PlaceInput
+              value={dropText}
+              onChange={(t) => {
+                setDropText(t)
+                setDrop(null)
+              }}
+              onSelect={setDrop}
+              placeholder="Dropoff location"
+              iconClass="vr-square"
+              bias={userLoc}
+            />
+            {mapError && <div className="vr-error">{mapError}</div>}
+            {error && <div className="vr-error">{error}</div>}
+            <button className="vr-search" onClick={handleSearch} disabled={loading}>
+              {loading ? 'Searching...' : 'Search'}
+            </button>
+          </div>
+
+          {hasRides && (
+            <div className="vr-rides">
+              <div className="vr-handle" />
+              <h1 className="vr-rides-title">Choose a ride</h1>
+              <Chips />
+              <div className="vr-rides-sub">
+                {route.distanceKm.toFixed(1)} km · {route.durationMin} min
+                {route.surge > 1 && (
+                  <span className="vr-surge"> · {route.reasons.length ? route.reasons.join(', ') : 'Fares higher than usual'}: Fares higher than usual</span>
+                )}
+              </div>
+              <div className="vr-rides-list">
+                {rides.map((ride, i) => {
+                  const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
+                  return (
+                    <React.Fragment key={ride.id}>
+                      {showSection && <h3 className="vr-section">{ride.section}</h3>}
+                      <div
+                        className={ride.id === selectedId ? 'vr-ride vr-ride-active' : 'vr-ride'}
+                        onClick={() => {
+                          setSelectedId(ride.id)
+                          setRequested(false)
+                        }}
+                      >
+                        <div className="vr-ride-icon">
+                          {ride.image ? <img src={ride.image} alt="" loading="lazy" /> : ride.icon}
+                        </div>
+                        <div className="vr-ride-info">
+                          <div className="vr-ride-name">
+                            {ride.name}
+                            {ride.seats > 0 && <span className="vr-seats"> 👤 {ride.seats}</span>}
+                          </div>
+                          <div className="vr-ride-price-m">₹{ride.fare.toFixed(2)}</div>
+                          <div className="vr-ride-time">
+                            {formatTime(ride.arrival)} · {ride.pickupEta} min
+                          </div>
+                          {ride.tag ? <span className="vr-tag">⚡ {ride.tag}</span> : <div className="vr-ride-desc">{ride.desc}</div>}
+                        </div>
+                        <div className="vr-ride-price">₹{ride.fare.toFixed(2)}</div>
+                      </div>
+                    </React.Fragment>
+                  )
+                })}
+              </div>
+              <div className="vr-requestbar">
+                <div className="vr-pay">
+                  <span className="vr-pay-icon">💵</span>
+                  <span>Cash</span>
+                  <svg className="vr-pay-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M9 6l6 6-6 6" />
+                  </svg>
+                </div>
+                <button className="vr-request" onClick={() => setRequested(true)}>
+                  {requested ? 'Finding your driver...' : `Request ${selected ? selected.name : ''}`}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="vr-map-wrap">
+            <div ref={mapDivRef} className="vr-map" />
+            <button className="vr-map-back" onClick={backFromRides} aria-label="Back">
               <BackArrow />
             </button>
-            <span>Plan your ride</span>
+            <button className="vr-locate" onClick={goToMyLocation} aria-label="My location">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2" strokeLinecap="round">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+              </svg>
+            </button>
           </div>
-          <h2 className="vr-title">Get a ride</h2>
-          <Chips />
-          <PlaceInput
-            value={pickupText}
-            onChange={(t) => {
-              setPickupText(t)
-              setPickup(null)
-            }}
-            onSelect={setPickup}
-            placeholder="Pickup location"
-            iconClass="vr-dot"
-            bias={userLoc}
-          />
-          <PlaceInput
-            value={dropText}
-            onChange={(t) => {
-              setDropText(t)
-              setDrop(null)
-            }}
-            onSelect={setDrop}
-            placeholder="Dropoff location"
-            iconClass="vr-square"
-            bias={userLoc}
-          />
-          {mapError && <div className="vr-error">{mapError}</div>}
-          {error && <div className="vr-error">{error}</div>}
-          <button className="vr-search" onClick={handleSearch} disabled={loading}>
-            {loading ? 'Searching...' : 'Search'}
-          </button>
-        </div>
-
-        {hasRides && (
-          <div className="vr-rides">
-            <div className="vr-handle" />
-            <h1 className="vr-rides-title">Choose a ride</h1>
-            <Chips />
-            <div className="vr-rides-sub">
-              {route.distanceKm.toFixed(1)} km · {route.durationMin} min
-              {route.surge > 1 && (
-                <span className="vr-surge"> · {route.reasons.length ? route.reasons.join(', ') : 'Fares higher than usual'}: Fares higher than usual</span>
-              )}
-            </div>
-            <div className="vr-rides-list">
-              {rides.map((ride, i) => {
-                const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
-                return (
-                  <React.Fragment key={ride.id}>
-                    {showSection && <h3 className="vr-section">{ride.section}</h3>}
-                    <div
-                      className={ride.id === selectedId ? 'vr-ride vr-ride-active' : 'vr-ride'}
-                      onClick={() => {
-                        setSelectedId(ride.id)
-                        setRequested(false)
-                      }}
-                    >
-                      <div className="vr-ride-icon">
-                        {ride.image ? <img src={ride.image} alt="" loading="lazy" /> : ride.icon}
-                      </div>
-                      <div className="vr-ride-info">
-                        <div className="vr-ride-name">
-                          {ride.name}
-                          {ride.seats > 0 && <span className="vr-seats"> 👤 {ride.seats}</span>}
-                        </div>
-                        <div className="vr-ride-price-m">₹{ride.fare.toFixed(2)}</div>
-                        <div className="vr-ride-time">
-                          {formatTime(ride.arrival)} · {ride.pickupEta} min
-                        </div>
-                        {ride.tag ? <span className="vr-tag">⚡ {ride.tag}</span> : <div className="vr-ride-desc">{ride.desc}</div>}
-                      </div>
-                      <div className="vr-ride-price">₹{ride.fare.toFixed(2)}</div>
-                    </div>
-                  </React.Fragment>
-                )
-              })}
-            </div>
-            <div className="vr-requestbar">
-              <div className="vr-pay">
-                <span className="vr-pay-icon">💵</span>
-                <span>Cash</span>
-                <svg className="vr-pay-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M9 6l6 6-6 6" />
-                </svg>
-              </div>
-              <button className="vr-request" onClick={() => setRequested(true)}>
-                {requested ? 'Finding your driver...' : `Request ${selected ? selected.name : ''}`}
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="vr-map-wrap">
-          <div ref={mapDivRef} className="vr-map" />
-          <button className="vr-map-back" onClick={backFromRides} aria-label="Back">
-            <BackArrow />
-          </button>
-          <button className="vr-locate" onClick={goToMyLocation} aria-label="My location">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2" strokeLinecap="round">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
-            </svg>
-          </button>
         </div>
       </div>
-    </div>
+    </>) : <Driver_LandingPage />
+    
   )
 }
 

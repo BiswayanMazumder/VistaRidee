@@ -38,6 +38,7 @@ const SignupUser = () => {
   const [confirmPassword, setConfirmPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [createdUser, setCreatedUser] = useState(null)
+    const [userType, setUserType] = useState('rider')
   const inputRefs = useRef([])
 
   const code = digits.join('')
@@ -150,6 +151,7 @@ const SignupUser = () => {
         signup_token: signupToken,
         username: name,
         password,
+        user_type: userType,
       })
       setCreatedUser(data.user)
       setPassword('')
@@ -361,6 +363,20 @@ const SignupUser = () => {
                   disabled={loading}
                   autoComplete="new-password"
                 />
+                                <label className="accountlabel" htmlFor="signup-usertype">Register as</label>
+                <select
+                  id="signup-usertype"
+                  className="accountinput accountselect"
+                  value={userType}
+                  onChange={(e) => {
+                    setUserType(e.target.value)
+                    setError('')
+                  }}
+                  disabled={loading}
+                >
+                  <option value="rider">Rider</option>
+                  <option value="driver">Driver</option>
+                </select>
                 {error && <div className="loginerror">{error}</div>}
                 <button type="submit" className="confirmlogin" disabled={loading}>
                   {loading ? <span className="btnspinner" aria-hidden="true" /> : 'Create account'}
@@ -372,7 +388,9 @@ const SignupUser = () => {
           {step === 'done' && (
             <div className="accountcard">
               <div className="otpheading">You're all set{createdUser ? `, ${createdUser.username}` : ''}!</div>
-              <div className="accountsub">Your account has been created for {identifier}.</div>
+              <div className="accountsub">
+                Your {createdUser?.user_type || userType} account has been created for {identifier}.
+              </div>
               <div className="loginsuccess">Your email has been verified.</div>
             </div>
           )}
