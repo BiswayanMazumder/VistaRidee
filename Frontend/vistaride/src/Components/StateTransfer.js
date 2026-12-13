@@ -73,21 +73,37 @@ export const getAuthHeaders = () => {
 
 export const SESSION_EXPIRED_EVENT = 'vistaride:session-expired'
 
+const buildUrl = (endpoint, params) => {
+  // Accept both '/api/x' and a full 'http://...' URL without doubling the base.
+  let url = /^https?:\/\//i.test(endpoint) ? endpoint : `${API_BASE_URL}${endpoint}`
+  if (params && typeof params === 'object') {
+    const qs = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.append(k, String(v))
+    })
+    const str = qs.toString()
+    if (str) url += (url.includes('?') ? '&' : '?') + str
+  }
+  return url
+}
+
 export const apiRequest = async (
   endpoint,
-  { method = 'GET', body, headers = {}, auth = true, signal } = {}
+  { method = 'GET', body, params, headers = {}, auth = true, signal } = {}
 ) => {
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData
   const hasBody = body !== undefined && body !== null
+  const authHeaders = auth ? getAuthHeaders() : {}
+  const sentToken = Boolean(authHeaders.Authorization)
 
   let res
   try {
-    res = await fetch(`${API_BASE_URL}${endpoint}`, {
+    res = await fetch(buildUrl(endpoint, params), {
       method,
       signal,
       headers: {
         ...(hasBody && !isForm ? { 'Content-Type': 'application/json' } : {}),
-        ...(auth ? getAuthHeaders() : {}),
+        ...authHeaders,
         ...headers,
       },
       body: hasBody ? (isForm ? body : JSON.stringify(body)) : undefined,
@@ -106,7 +122,7 @@ export const apiRequest = async (
     data = null
   }
 
-  if (res.status === 401 && auth) {
+  if (res.status === 401 && auth && sentToken) {
     clearSession()
     window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
   }
@@ -121,7 +137,11 @@ export const apiRequest = async (
   return data
 }
 
-export const apiGet = (endpoint, options) => apiRequest(endpoint, { ...options, method: 'GET' })
+// GET: apiGet('/api/rides/types')
+//      apiGet('/api/location/search', { params: { q: 'airport', lat, lng } })
+export const apiGet = (endpoint, options) =>
+  apiRequest(endpoint, { ...options, method: 'GET' })
 
+// POST: apiPost('/api/pricing/quote', { pickup, drop, distance_m, ... })
 export const apiPost = (endpoint, body, options) =>
   apiRequest(endpoint, { ...options, method: 'POST', body })
