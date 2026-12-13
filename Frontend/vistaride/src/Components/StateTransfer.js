@@ -1,4 +1,4 @@
-export const API_BASE_URL = 'http://127.0.0.1:5000'
+export const API_BASE_URL = 'https://vistaridee.onrender.com'
 const SESSION_KEY = 'vistaride_session'
 const DEVICE_KEY = 'vistaride_device_id'
 
