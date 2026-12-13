@@ -1,37 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react'
 import './LoginUser.css'
 import { useNavigate } from 'react-router-dom'
-import { API_BASE_URL } from '../Components/StateTransfer'
+import { API_BASE_URL, getDeviceId, getSession, saveSession } from '../Components/StateTransfer'
 
 const API_BASE = API_BASE_URL
 const DEFAULT_OTP_LENGTH = 6
-const DEVICE_KEY = 'vistaride_device_id'
-const SESSION_KEY = 'vistaride_session'
-
-const getDeviceId = () => {
-  try {
-    let id = localStorage.getItem(DEVICE_KEY)
-    if (!id) {
-      id = window.crypto && window.crypto.randomUUID
-        ? window.crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`
-      localStorage.setItem(DEVICE_KEY, id)
-    }
-    return id
-  } catch {
-    return ''
-  }
-}
-
-const saveSession = (token, user) => {
-  try {
-    if (token) {
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ token, user }))
-    }
-  } catch {
-    return
-  }
-}
 
 const postJson = async (path, body) => {
   const res = await fetch(`${API_BASE}${path}`, {
@@ -54,6 +27,7 @@ const readError = (err) =>
     : err.message
 
 const LoginUser = () => {
+  const navigate = useNavigate()
   const [step, setStep] = useState('credentials')
   const [identifier, setIdentifier] = useState('')
   const [password, setPassword] = useState('')
@@ -76,6 +50,11 @@ const LoginUser = () => {
   useEffect(() => {
     document.title = 'Login with Vistaride'
   }, [])
+  useEffect(() => {
+    if (getSession()) {
+      navigate('/go/home', { replace: true })
+    }
+  }, [navigate])
 
   useEffect(() => {
     if (step === 'otp') {
@@ -89,8 +68,23 @@ const LoginUser = () => {
     return () => clearTimeout(timer)
   }, [resendIn])
 
+  // Navigate after login finishes (instead of calling navigate during render).
+  useEffect(() => {
+    if (step === 'done') {
+      navigate('/go/home', { replace: true })
+    }
+  }, [step, navigate])
+
   const finishLogin = (data) => {
-    saveSession(data.session_token, data.user)
+    const saved = saveSession({
+      token: data.session_token,
+      user: data.user,
+      expiresAt: data.expires_at, // optional: only used if backend sends it
+    })
+    if (!saved) {
+      setError('Could not save your session on this device. Please check your browser settings.')
+      return
+    }
     setUser(data.user)
     setPassword('')
     setChallengeToken('')
@@ -231,7 +225,7 @@ const LoginUser = () => {
     setDigits(Array.from({ length: otpLength }, (_, i) => pasted[i] || ''))
     inputRefs.current[Math.min(pasted.length, otpLength - 1)]?.focus()
   }
-  const navigate=useNavigate();
+
   return (
     <div className='dvvhjnvkdfm'>
       {loading && <div className="toploader" role="progressbar" aria-label="Please wait" />}
@@ -359,10 +353,6 @@ const LoginUser = () => {
                 </button>
               </div>
             </div>
-          )}
-
-          {step === 'done' && (
-            navigate('/go/home')
           )}
         </div>
       </div>

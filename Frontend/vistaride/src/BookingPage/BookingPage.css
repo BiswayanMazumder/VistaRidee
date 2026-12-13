@@ -1,11 +1,891 @@
-.BookingPageHeaderdesign{
+.BookingPageHeaderdesign {
     display: flex;
-    width: 100vw;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0 32px;
     background-color: white;
-    border-bottom:5px solid #e4e4e4;
+    border-bottom: 5px solid #e4e4e4;
     height: 70px;
-    font-family: 'UberMove', 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
+    position: relative;
+}
+
+.vistalogoandbtns {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 100%;
+    gap: 48px;
+}
+
+.vistalogo {
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -1px;
+    color: #000;
+}
+
+.vistanav {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    height: 100%;
+}
+
+.vistanavbtn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 20px;
+    height: 100%;
+    background: transparent;
+    border: none;
+    border-bottom: 4px solid transparent;
+    margin-bottom: -5px;
+    padding-bottom: 1px;
+    font-family: inherit;
+    font-size: 16px;
+    font-weight: 500;
+    color: #000;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+
+.vistanavbtn:hover {
+    background-color: #f6f6f6;
+}
+
+.vistanavbtn.active {
+    border-bottom-color: #000;
+}
+
+.vistaheaderright {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 14px;
+    position: relative;
+}
+
+.vistaactivitybtn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 48px;
+    padding: 0 20px;
+    background-color: #f3f3f3;
+    border: none;
+    border-radius: 999px;
+    font-family: inherit;
+    font-size: 16px;
+    font-weight: 500;
+    color: #000;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+
+.vistaactivitybtn:hover {
+    background-color: #e8e8e8;
+}
+
+.vistaprofilebtn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: transparent;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    color: #000;
+}
+
+.vistaavatar {
+    width: 50px;
+    height: 50px;
+    border-radius: 50%;
+    background-color: #757575;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    flex-shrink: 0;
+}
+
+.vistaavatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.vistaavatarletter {
+    color: #fff;
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1;
+    user-select: none;
+}
+
+.vistamenu {
+    position: absolute;
+    top: 62px;
+    right: 0;
+    min-width: 230px;
+    background: #fff;
+    border-radius: 12px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+    padding: 8px 0;
+    z-index: 50;
+}
+
+.vistamenuhead {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 16px 12px;
+    border-bottom: 1px solid #eee;
+}
+
+.vistamenuname {
+    font-size: 15px;
+    font-weight: 600;
+    color: #000;
+}
+
+.vistamenuemail {
+    font-size: 13px;
+    color: #666;
+    word-break: break-all;
+}
+
+.vistamenuitem {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: none;
+    padding: 12px 16px;
+    font-family: inherit;
+    font-size: 15px;
+    color: #000;
+    cursor: pointer;
+}
+
+.vistamenuitem:hover {
+    background-color: #f6f6f6;
+}
+.vr-layout {
+    display: grid;
+    gap: 32px;
+    padding: 40px 32px;
+    box-sizing: border-box;
+    width: 100%;
+    height: calc(100vh - 75px);
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    background: #fff;
+}
+
+.vr-layout-two {
+    grid-template-columns: 410px 1fr;
+}
+
+.vr-layout-three {
+    grid-template-columns: 410px minmax(380px, 1fr) minmax(320px, 1fr);
+}
+
+.vr-panel {
+    border: 1px solid #e4e4e4;
+    border-radius: 16px;
+    padding: 20px;
+    align-self: start;
+    background: #fff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+}
+
+.vr-title {
+    margin: 0 0 16px 0;
+    font-size: 24px;
+    font-weight: 700;
+}
+
+.vr-field-wrap {
+    position: relative;
+    margin-bottom: 12px;
+}
+
+.vr-field {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    background: #f3f3f3;
+    border-radius: 10px;
+    padding: 0 16px;
+    height: 54px;
+}
+
+.vr-field:focus-within {
+    outline: 2px solid #000;
+    background: #fff;
+}
+
+.vr-field input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-family: inherit;
+    font-size: 17px;
+    color: #000;
+    height: 100%;
+}
+
+.vr-field input::placeholder {
+    color: #5e5e5e;
+}
+
+.vr-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #000;
+    flex-shrink: 0;
+}
+
+.vr-square {
+    width: 12px;
+    height: 12px;
+    background: #000;
+    flex-shrink: 0;
+}
+
+.vr-suggestions {
+    position: absolute;
+    top: 60px;
+    left: 0;
+    right: 0;
+    margin: 0;
+    padding: 6px 0;
+    list-style: none;
+    background: #fff;
+    border-radius: 12px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+    z-index: 100;
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+.vr-suggestions li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    cursor: pointer;
+}
+
+.vr-suggestions li:hover {
+    background: #f6f6f6;
+}
+
+.vr-sug-pin {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: #eee;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    flex-shrink: 0;
+}
+
+.vr-sug-main {
+    font-size: 15px;
+    font-weight: 500;
+    color: #000;
+}
+
+.vr-sug-sec {
+    font-size: 13px;
+    color: #666;
+    margin-top: 2px;
+}
+
+.vr-error {
+    color: #d93025;
+    font-size: 14px;
+    margin-bottom: 10px;
+}
+
+.vr-search {
+    width: 100%;
+    height: 52px;
+    margin-top: 8px;
+    background: #000;
+    color: #fff;
+    border: none;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 17px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.vr-search:hover {
+    background: #222;
+}
+
+.vr-search:disabled {
+    background: #777;
+    cursor: not-allowed;
+}
+
+.vr-rides {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    position: relative;
+}
+
+.vr-rides-title {
+    margin: 0;
+    font-size: 40px;
+    font-weight: 700;
+    letter-spacing: -1px;
+}
+
+.vr-rides-sub {
+    margin: 6px 0 16px 0;
+    font-size: 15px;
+    color: #555;
+}
+
+.vr-surge {
+    color: #b45309;
+    font-weight: 500;
+}
+
+.vr-rides-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 4px 110px 4px;
+}
+
+.vr-ride {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 18px 20px;
+    border: 2px solid transparent;
+    border-radius: 14px;
+    cursor: pointer;
+    margin-bottom: 4px;
+}
+
+.vr-ride:hover {
+    background: #f6f6f6;
+}
+
+.vr-ride-active {
+    border-color: #000;
+    background: #fff;
+}
+
+.vr-ride-active:hover {
+    background: #fff;
+}
+
+.vr-ride-icon {
+    font-size: 40px;
+    width: 64px;
+    text-align: center;
+    flex-shrink: 0;
+}
+
+.vr-ride-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.vr-ride-name {
+    font-size: 20px;
+    font-weight: 600;
+}
+
+.vr-seats {
+    font-size: 14px;
+    font-weight: 500;
+    margin-left: 6px;
+}
+
+.vr-ride-time {
+    font-size: 16px;
+    margin-top: 2px;
+}
+
+.vr-ride-desc {
+    font-size: 15px;
+    color: #555;
+    margin-top: 2px;
+}
+
+.vr-tag {
+    display: inline-block;
+    margin-top: 4px;
+    background: #276ef1;
+    color: #fff;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 4px;
+}
+
+.vr-ride-price {
+    font-size: 20px;
+    font-weight: 500;
+    flex-shrink: 0;
+}
+
+.vr-requestbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 18px 20px;
+    background: #fff;
+    border-radius: 14px;
+    box-shadow: 0 -2px 16px rgba(0, 0, 0, 0.12);
+}
+
+.vr-pay {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 18px;
+    font-weight: 500;
+    min-width: 110px;
+}
+
+.vr-pay-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+    background: #d9f2d9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.vr-request {
+    flex: 1;
+    height: 56px;
+    background: #000;
+    color: #fff;
+    border: none;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 18px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.vr-request:hover {
+    background: #222;
+}
+
+.vr-map-wrap {
+    min-height: 0;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #e5e3df;
+}
+
+.vr-map {
+    width: 100%;
+    height: 100%;
+}
+
+.vr-mobile-top,
+.vr-chips,
+.vr-map-back {
+    display: none;
+}
+
+@media (max-width: 1100px) and (min-width: 769px) {
+    .vr-layout-two,
+    .vr-layout-three {
+        grid-template-columns: 1fr;
+        height: auto;
+    }
+
+    .vr-map-wrap {
+        height: 420px;
+    }
+
+    .vr-rides-list {
+        padding-bottom: 20px;
+    }
+
+    .vr-requestbar {
+        position: static;
+        margin-top: 12px;
+    }
+}
+
+@media (max-width: 768px) {
+    .BookingPageHeaderdesign {
+        display: none;
+    }
+
+    .vr-layout,
+    .vr-layout-two,
+    .vr-layout-three {
+        display: flex;
+        flex-direction: column;
+        gap: 0;
+        padding: 0;
+        height: 100vh;
+        height: 100dvh;
+        overflow: hidden;
+    }
+
+    .vr-panel {
+        flex: 1;
+        align-self: stretch;
+        border: none;
+        border-radius: 0;
+        box-shadow: none;
+        padding: 12px 16px 24px;
+        overflow-y: auto;
+    }
+
+    .vr-title {
+        display: none;
+    }
+
+    .vr-mobile-top {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        position: relative;
+        height: 48px;
+        margin-bottom: 12px;
+    }
+
+    .vr-mobile-top button {
+        position: absolute;
+        left: 0;
+        display: flex;
+        background: transparent;
+        border: none;
+        padding: 8px;
+        cursor: pointer;
+    }
+
+    .vr-mobile-top span {
+        font-size: 22px;
+        font-weight: 700;
+    }
+
+    .vr-chips {
+        display: flex;
+        gap: 12px;
+        margin-bottom: 16px;
+    }
+
+    .vr-chip {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        height: 48px;
+        padding: 0 16px;
+        background: #f3f3f3;
+        border: none;
+        border-radius: 999px;
+        font-family: inherit;
+        font-size: 16px;
+        font-weight: 500;
+        color: #000;
+        cursor: pointer;
+    }
+
+    .vr-field {
+        height: 52px;
+    }
+
+    .vr-suggestions {
+        position: static;
+        max-height: none;
+        overflow: visible;
+        margin: 4px 0 0 0;
+        padding: 0;
+        border-radius: 0;
+        box-shadow: none;
+    }
+
+    .vr-suggestions li {
+        padding: 14px 4px;
+        border-bottom: 1px solid #f0f0f0;
+    }
+
+    .vr-sug-main {
+        font-size: 17px;
+    }
+
+    .vr-sug-sec {
+        font-size: 15px;
+    }
+
+    .vr-map-wrap {
+        display: none;
+    }
+
+    .vr-layout-three .vr-panel {
+        display: none;
+    }
+
+    .vr-layout-three .vr-map-wrap {
+        display: block;
+        order: 1;
+        flex: none;
+        height: 40vh;
+        border-radius: 0;
+    }
+
+    .vr-layout-three .vr-rides {
+        order: 2;
+        flex: 1;
+        min-height: 0;
+        padding: 16px 12px 0;
+    }
+
+    .vr-rides-title {
+        font-size: 28px;
+    }
+
+    .vr-rides-sub {
+        margin-bottom: 8px;
+    }
+
+    .vr-rides-list {
+        padding-bottom: 96px;
+    }
+
+    .vr-ride {
+        padding: 12px;
+        gap: 10px;
+    }
+
+    .vr-ride-icon {
+        font-size: 32px;
+        width: 48px;
+    }
+
+    .vr-ride-name,
+    .vr-ride-price {
+        font-size: 17px;
+    }
+
+    .vr-requestbar {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        padding: 12px 16px;
+        border-radius: 16px 16px 0 0;
+        z-index: 20;
+    }
+
+    .vr-request {
+        height: 50px;
+        font-size: 16px;
+    }
+
+    .vr-map-back {
+        display: flex;
+        position: absolute;
+        top: 12px;
+        left: 12px;
+        width: 44px;
+        height: 44px;
+        align-items: center;
+        justify-content: center;
+        background: #fff;
+        border: none;
+        border-radius: 50%;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+        cursor: pointer;
+        z-index: 5;
+    }
+
+    .vr-locate {
+        right: 12px;
+        bottom: 12px;
+        width: 44px;
+        height: 44px;
+    }
+}
+.vr-map-wrap {
+    position: relative;
+}
+
+.vr-locate {
+    position: absolute;
+    right: 20px;
+    bottom: 140px;
+    width: 50px;
+    height: 50px;
+    border: none;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 5;
+}
+
+.vr-locate:hover {
+    background: #f3f3f3;
+}
+.vr-handle,
+.vr-ride-price-m,
+.vr-pay-chev {
+    display: none;
+}
+
+@media (max-width: 768px) {
+    .vr-layout-three .vr-map-wrap {
+        height: 42vh;
+    }
+
+    .vr-layout-three .vr-rides {
+        order: 2;
+        flex: 1;
+        min-height: 0;
+        padding: 0;
+        margin-top: -20px;
+        background: #fff;
+        border-radius: 20px 20px 0 0;
+        box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.12);
+        position: relative;
+        z-index: 3;
+    }
+
+    .vr-handle {
+        display: block;
+        width: 40px;
+        height: 4px;
+        border-radius: 2px;
+        background: #d4d4d4;
+        margin: 10px auto 6px;
+    }
+
+    .vr-rides-title {
+        font-size: 20px;
+        font-weight: 500;
+        letter-spacing: 0;
+        text-align: center;
+        margin: 0;
+        padding: 6px 0 14px;
+        border-bottom: 1px solid #ececec;
+    }
+
+    .vr-rides-sub {
+        display: none;
+    }
+
+    .vr-rides .vr-chips {
+        margin: 0;
+        padding: 12px 12px 8px;
+    }
+
+    .vr-rides .vr-chip {
+        height: 44px;
+        font-size: 15px;
+    }
+
+    .vr-rides-list {
+        padding: 4px 6px 190px 6px;
+    }
+
+    .vr-ride {
+        align-items: center;
+        padding: 10px 12px;
+        gap: 12px;
+        border-radius: 12px;
+    }
+
+    .vr-ride-icon {
+        font-size: 36px;
+        width: 56px;
+    }
+
+    .vr-ride-name {
+        font-size: 18px;
+        font-weight: 500;
+    }
+
+    .vr-ride-price {
+        display: none;
+    }
+
+    .vr-ride-price-m {
+        display: block;
+        font-size: 18px;
+        font-weight: 500;
+        margin-top: 2px;
+    }
+
+    .vr-ride-time {
+        font-size: 16px;
+        margin-top: 2px;
+    }
+
+    .vr-ride-desc {
+        display: none;
+    }
+
+    .vr-requestbar {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 4px;
+        padding: 6px 16px 16px;
+        border-radius: 0;
+        background: #fff;
+        box-shadow: 0 -1px 0 #ececec;
+        z-index: 20;
+    }
+
+    .vr-pay {
+        width: 100%;
+        min-width: 0;
+        padding: 6px 0;
+    }
+
+    .vr-pay-chev {
+        display: block;
+        margin-left: auto;
+    }
+
+    .vr-request {
+        flex: none;
+        width: 100%;
+        height: 52px;
+        font-size: 17px;
+    }
+
+    .vr-locate {
+        bottom: 36px;
+    }
 }

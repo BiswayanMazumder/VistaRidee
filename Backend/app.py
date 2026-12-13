@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import threading
+from functools import wraps
 import time
 
 import psycopg2
@@ -17,7 +18,7 @@ from dotenv import load_dotenv
 from flask import Flask, g, jsonify, request
 from flask_cors import CORS
 from upstash_redis import Redis
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -698,7 +699,7 @@ def neon_auth_sign_in(email, password):
     except ValueError:
         body = {}
     user = body.get("user") or {}
-    token = body.get("token") or res.headers.get("set-auth-token")
+    token = res.headers.get("set-auth-token") or body.get("token")
     return {"token": token, "user_id": str(user.get("id") or "") or None}
 
 
@@ -1000,6 +1001,411 @@ def resolve_ip_location():
         remember(IP_CACHE, cache_key, {"ts": time.monotonic(), "data": found})
     return found
 
+SESSION_TTL = int(os.getenv("SESSION_TTL") or "604800")
+
+
+def session_key(token):
+    return f"session:{hashlib.sha256(token.encode()).hexdigest()}"
+
+
+def create_session(r, user, neon):
+    token = secrets.token_urlsafe(32)
+    r.set(
+        session_key(token),
+        json.dumps(
+            {
+                "user_id": user["id"],
+                "email": user["email"],
+                "username": user["username"],
+                "neon_token": neon.get("token"),
+            }
+        ),
+        ex=SESSION_TTL,
+    )
+    return token
+
+
+def session_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token:
+            return error("Missing session token.", 401)
+        try:
+            raw = get_redis().get(session_key(token))
+        except ConfigError as e:
+            return error(str(e), 500)
+        except Exception:
+            log.exception("session_required: redis failed")
+            return error("Could not verify your session right now.", 502)
+        if not raw:
+            return error("Session expired. Please log in again.", 401)
+        try:
+            data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        except ValueError:
+            return error("Session expired. Please log in again.", 401)
+        g.session_user = data
+        g.session_token = token
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+PRICING_QUOTE_TTL = int(os.getenv("PRICING_QUOTE_TTL") or "300")
+PRICING_MAX_SURGE = max(1.0, float(os.getenv("PRICING_MAX_SURGE") or "2.0"))
+PRICING_DEMAND_BASELINE = max(1.0, float(os.getenv("PRICING_DEMAND_BASELINE") or "6"))
+PRICING_RATE_LIMIT = int(os.getenv("PRICING_RATE_LIMIT") or "60")
+PRICING_AIRPORT_FEE = float(os.getenv("PRICING_AIRPORT_FEE") or "50")
+PRICING_GST_RATE = float(os.getenv("PRICING_GST_RATE") or "0.05")
+PRICING_EVENT_DATES = {
+    d.strip() for d in (os.getenv("PRICING_EVENT_DATES") or "").split(",") if d.strip()
+}
+WEATHER_CACHE = {}
+
+PRICING_WEEKDAY_SURGE = (
+    [0.15] * 5 + [0.0, 0.0, 0.1] + [0.3] * 3 + [0.0] * 6 + [0.2, 0.4, 0.4, 0.3, 0.15, 0.2, 0.2]
+)
+PRICING_WEEKEND_SURGE = (
+    [0.2] * 4 + [0.0] * 5 + [0.05] * 2 + [0.0] + [0.05] * 3 + [0.0] * 2 + [0.25] * 7
+)
+
+PRICING_PRODUCTS = [
+    {"id": "go", "base": 40.0, "per_km": 12.0, "per_min": 1.0, "min_fare": 80.0,
+     "booking_fee": 5.0, "surge_sensitivity": 1.0, "time_factor": 1.0, "base_eta": 3},
+    {"id": "bike", "base": 15.0, "per_km": 5.5, "per_min": 0.6, "min_fare": 30.0,
+     "booking_fee": 3.0, "surge_sensitivity": 0.7, "time_factor": 0.85, "base_eta": 2},
+    {"id": "auto", "base": 25.0, "per_km": 9.0, "per_min": 0.8, "min_fare": 45.0,
+     "booking_fee": 3.0, "surge_sensitivity": 0.8, "time_factor": 1.0, "base_eta": 1},
+    {"id": "premier", "base": 55.0, "per_km": 15.0, "per_min": 1.3, "min_fare": 110.0,
+     "booking_fee": 7.0, "surge_sensitivity": 1.15, "time_factor": 1.0, "base_eta": 4},
+]
+
+PRICING_CITIES = [
+    ("Bhubaneswar", 20.2961, 85.8245, 1.0),
+    ("Kolkata", 22.5726, 88.3639, 1.0),
+    ("Delhi", 28.6139, 77.2090, 1.1),
+    ("Mumbai", 19.0760, 72.8777, 1.15),
+    ("Bengaluru", 12.9716, 77.5946, 1.1),
+    ("Chennai", 13.0827, 80.2707, 1.0),
+    ("Hyderabad", 17.3850, 78.4867, 1.05),
+    ("Pune", 18.5204, 73.8567, 1.0),
+    ("Ahmedabad", 23.0225, 72.5714, 0.95),
+]
+
+PRICING_AIRPORTS = [
+    ("Biju Patnaik International", 20.2444, 85.8178),
+    ("Netaji Subhas Chandra Bose International", 22.6547, 88.4467),
+    ("Indira Gandhi International", 28.5562, 77.1000),
+    ("Chhatrapati Shivaji Maharaj International", 19.0896, 72.8656),
+    ("Kempegowda International", 13.1986, 77.7066),
+    ("Chennai International", 12.9941, 80.1709),
+    ("Rajiv Gandhi International", 17.2403, 78.4294),
+    ("Pune International", 18.5793, 73.9089),
+    ("Sardar Vallabhbhai Patel International", 23.0772, 72.6347),
+]
+
+
+def pricing_city(lat, lng):
+    best = None
+    for name, clat, clng, mult in PRICING_CITIES:
+        dist = haversine_km(lat, lng, clat, clng)
+        if dist <= 60 and (best is None or dist < best[0]):
+            best = (dist, name, mult)
+    if best:
+        return best[1], best[2]
+    return None, 1.0
+
+
+def pricing_airport(lat, lng):
+    for name, alat, alng in PRICING_AIRPORTS:
+        if haversine_km(lat, lng, alat, alng) <= 3.0:
+            return name
+    return None
+
+
+def pricing_time_surge(now):
+    table = PRICING_WEEKEND_SURGE if now.weekday() >= 5 else PRICING_WEEKDAY_SURGE
+    value = table[now.hour]
+    if value <= 0:
+        return 0.0, None
+    if now.hour >= 22 or now.hour < 5:
+        return value, "Late night"
+    if now.weekday() < 5 and value >= 0.2:
+        return value, "Rush hour"
+    return value, "Busy time"
+
+
+def pricing_weather(lat, lng):
+    key = (round(lat, 1), round(lng, 1))
+    cached = WEATHER_CACHE.get(key)
+    if cached and (time.monotonic() - cached["ts"]) < 600:
+        return cached["data"]
+    data = None
+    try:
+        res = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lng,
+                "current": "temperature_2m,precipitation,weather_code",
+                "timezone": "auto",
+            },
+            timeout=4,
+        )
+        res.raise_for_status()
+        cur = (res.json() or {}).get("current") or {}
+        data = {
+            "temperature": cur.get("temperature_2m"),
+            "precipitation": cur.get("precipitation") or 0.0,
+            "weather_code": cur.get("weather_code"),
+        }
+    except Exception:
+        log.exception("pricing: weather lookup failed")
+    remember(WEATHER_CACHE, key, {"ts": time.monotonic(), "data": data})
+    return data
+
+
+def pricing_weather_surge(w):
+    if not w:
+        return 0.0, None
+    precip = float(w.get("precipitation") or 0)
+    code = w.get("weather_code")
+    temp = w.get("temperature")
+    if code in (95, 96, 99) or precip >= 7.5:
+        return 0.4, "Thunderstorm or heavy rain"
+    if precip >= 2.5 or code in (65, 82):
+        return 0.25, "Rain"
+    if precip >= 0.2 or code in (51, 53, 55, 61, 63, 80, 81):
+        return 0.1, "Light rain"
+    if code in (45, 48):
+        return 0.08, "Fog"
+    if temp is not None and temp >= 41:
+        return 0.05, "Extreme heat"
+    return 0.0, None
+
+
+def pricing_demand(r, lat, lng, fingerprint):
+    if r is None:
+        return 0.0, 0.0
+    cell = f"{round(lat / 0.05)}:{round(lng / 0.05)}"
+    bucket = int(time.time() // 300)
+    cur_key = f"pricing:demand:{cell}:{bucket}"
+    prev_key = f"pricing:demand:{cell}:{bucket - 1}"
+    try:
+        r.sadd(cur_key, fingerprint)
+        r.expire(cur_key, 900)
+        current = int(r.scard(cur_key) or 0)
+        previous = int(r.scard(prev_key) or 0)
+    except Exception:
+        log.exception("pricing: demand lookup failed")
+        return 0.0, 0.0
+    active = current + 0.5 * previous
+    return active, active / PRICING_DEMAND_BASELINE
+
+
+def pricing_rate_limited(r, ip):
+    if r is None:
+        return False
+    key = f"pricing:rl:{ip}:{int(time.time() // 60)}"
+    try:
+        count = r.incr(key)
+        if count == 1:
+            r.expire(key, 90)
+        return count > PRICING_RATE_LIMIT
+    except Exception:
+        return False
+
+
+@app.post("/api/pricing/quote")
+def pricing_quote():
+    data = request.get_json(silent=True) or {}
+    pickup = data.get("pickup") or {}
+    drop = data.get("drop") or {}
+    p = valid_coords(pickup.get("lat"), pickup.get("lng"))
+    d = valid_coords(drop.get("lat"), drop.get("lng"))
+    if not p or not d:
+        return error("Valid pickup and drop coordinates are required.")
+
+    try:
+        distance_km = float(data.get("distance_m")) / 1000.0
+        free_s = float(data.get("duration_s"))
+        traffic_s = float(data.get("traffic_duration_s") or free_s)
+        toll = float(data.get("toll") or 0)
+    except (TypeError, ValueError):
+        return error("distance_m and duration_s must be numbers.")
+    if not all(math.isfinite(v) for v in (distance_km, free_s, traffic_s, toll)):
+        return error("distance_m and duration_s must be valid numbers.")
+
+    straight_km = haversine_km(p[0], p[1], d[0], d[1])
+    if straight_km < 0.05:
+        return error("Pickup and dropoff are too close together.")
+    if distance_km <= 0 or distance_km > 1500:
+        return error("Route distance is out of range.")
+    if distance_km < straight_km * 0.9 - 0.2 or distance_km > straight_km * 4 + 3:
+        return error("Route distance does not match the selected locations.")
+
+    free_s = max(60.0, min(free_s, 86400.0))
+    traffic_s = max(free_s * 0.8, min(traffic_s, free_s * 4.0))
+    toll = max(0.0, min(toll, 1500.0))
+
+    try:
+        r = get_redis()
+    except ConfigError:
+        r = None
+
+    ip = client_ip() or request.remote_addr or "unknown"
+    if pricing_rate_limited(r, ip):
+        return error("Too many price requests. Please wait a moment.", 429)
+
+    fingerprint = hashlib.sha256(
+        f"{ip}|{request.headers.get('User-Agent', '')}".encode()
+    ).hexdigest()[:16]
+
+    now = datetime.now(IST)
+    time_surge, time_reason = pricing_time_surge(now)
+    weather = pricing_weather(p[0], p[1])
+    weather_surge, weather_reason = pricing_weather_surge(weather)
+    active, demand_ratio = pricing_demand(r, p[0], p[1], fingerprint)
+    demand_surge = round(min(0.6, max(0.0, (demand_ratio - 1.0) * 0.2)), 2)
+    event_surge = 0.15 if now.strftime("%Y-%m-%d") in PRICING_EVENT_DATES else 0.0
+
+    raw_surge = 1.0 + time_surge + weather_surge + demand_surge + event_surge
+    surge = min(PRICING_MAX_SURGE, max(1.0, raw_surge))
+    surge = math.floor(surge * 10 + 0.5) / 10
+
+    reasons = []
+    if time_reason:
+        reasons.append(time_reason)
+    if weather_reason:
+        reasons.append(weather_reason)
+    if demand_surge > 0:
+        reasons.append("High demand in your area")
+    if event_surge > 0:
+        reasons.append("Festival or high-demand day")
+
+    city_name, city_mult = pricing_city(p[0], p[1])
+    airport = pricing_airport(p[0], p[1]) or pricing_airport(d[0], d[1])
+    airport_fee = PRICING_AIRPORT_FEE if airport else 0.0
+
+    traffic_ratio = traffic_s / free_s
+    if traffic_ratio >= 1.5:
+        traffic_level = "heavy"
+    elif traffic_ratio >= 1.2:
+        traffic_level = "moderate"
+    else:
+        traffic_level = "light"
+
+    demand_eta = min(6, int(max(0.0, demand_ratio - 1.0) * 2))
+    weather_eta = 2 if weather_surge >= 0.25 else (1 if weather_surge > 0 else 0)
+
+    rides = []
+    for prod in PRICING_PRODUCTS:
+        eff = round(1.0 + (surge - 1.0) * prod["surge_sensitivity"], 2)
+        eff = min(eff, PRICING_MAX_SURGE)
+        minutes = (traffic_s / 60.0) * prod["time_factor"]
+        near_km = min(distance_km, 20.0)
+        far_km = max(0.0, distance_km - 20.0)
+        distance_charge = prod["per_km"] * (near_km + 0.85 * far_km)
+        time_charge = prod["per_min"] * minutes
+        metered = (prod["base"] + distance_charge + time_charge) * city_mult
+        surged = metered * eff
+        floor_fare = prod["min_fare"] * city_mult
+        final_metered = max(surged, floor_fare)
+        subtotal = final_metered + prod["booking_fee"] + airport_fee + toll
+        gst = subtotal * PRICING_GST_RATE
+        total = subtotal + gst
+        rides.append(
+            {
+                "id": prod["id"],
+                "fare": round(total, 2),
+                "pickup_eta_min": prod["base_eta"] + demand_eta + weather_eta,
+                "surge_multiplier": eff,
+                "breakdown": {
+                    "base": round(prod["base"] * city_mult, 2),
+                    "distance": round(distance_charge * city_mult, 2),
+                    "time": round(time_charge * city_mult, 2),
+                    "surge": round(surged - metered, 2),
+                    "minimum_fare_adjustment": round(max(0.0, floor_fare - surged), 2),
+                    "booking_fee": prod["booking_fee"],
+                    "airport_fee": airport_fee,
+                    "toll": round(toll, 2),
+                    "gst": round(gst, 2),
+                },
+            }
+        )
+
+    quote_id = secrets.token_urlsafe(9)
+    valid_until = int(time.time()) + PRICING_QUOTE_TTL
+    payload = {
+        "ok": True,
+        "quote_id": quote_id,
+        "currency": "INR",
+        "valid_for_seconds": PRICING_QUOTE_TTL,
+        "valid_until": valid_until,
+        "route": {
+            "distance_km": round(distance_km, 2),
+            "duration_min": round(free_s / 60.0, 1),
+            "traffic_duration_min": round(traffic_s / 60.0, 1),
+            "traffic": traffic_level,
+            "city": city_name,
+            "airport": airport,
+        },
+        "surge": {
+            "multiplier": surge,
+            "level": "high" if surge >= 1.5 else ("moderate" if surge > 1.0 else "normal"),
+            "reasons": reasons,
+            "factors": {
+                "time": time_surge,
+                "weather": weather_surge,
+                "demand": demand_surge,
+                "event": event_surge,
+            },
+            "active_requesters": round(active, 1),
+        },
+        "weather": (
+            {
+                "summary": weather_reason or "Clear",
+                "temperature_c": weather.get("temperature"),
+                "precipitation_mm": weather.get("precipitation"),
+            }
+            if weather
+            else None
+        ),
+        "rides": rides,
+        "locked": False,
+    }
+
+    if r is not None:
+        try:
+            r.set(f"pricing:quote:{quote_id}", json.dumps({**payload, "locked": True}), ex=PRICING_QUOTE_TTL)
+            payload["locked"] = True
+        except Exception:
+            log.exception("pricing: could not store quote")
+
+    return jsonify(payload)
+
+
+@app.get("/api/pricing/quote/<quote_id>")
+def pricing_quote_lookup(quote_id):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{8,32}", quote_id):
+        return error("Invalid quote id.")
+    try:
+        raw = get_redis().get(f"pricing:quote:{quote_id}")
+    except ConfigError as e:
+        return error(str(e), 500)
+    except Exception:
+        log.exception("pricing: quote lookup failed")
+        return error("Could not load that price right now.", 502)
+    if not raw:
+        return error("This price has expired. Please search again.", 404)
+    try:
+        data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except ValueError:
+        return error("This price has expired. Please search again.", 404)
+    return jsonify(data)
+
 
 @app.get("/api/health")
 def health():
@@ -1188,12 +1594,12 @@ def complete_signup():
             conn.close()
 
     return jsonify({"ok": True, "user": {"id": user_id, "email": identifier, "username": username}})
-def login_success_payload(user, neon):
+def login_success_payload(r, user, neon):
     return {
         "ok": True,
         "otp_required": False,
         "user": {"id": user["id"], "email": user["email"], "username": user["username"]},
-        "session_token": neon.get("token"),
+        "session_token": create_session(r, user, neon),
     }
 
 
@@ -1315,7 +1721,7 @@ def login():
             otp_sent=False, neon_user_id=neon.get("user_id"),
             session_issued=bool(neon.get("token")), response_status=200,
         )
-        return jsonify(login_success_payload(user, neon))
+        return jsonify(login_success_payload(r, user, neon))
     except ConfigError as e:
         log.exception("login: configuration error")
         return error(str(e), 500)
@@ -1478,7 +1884,7 @@ def login_verify_otp():
             otp_verified=True, otp_attempts=attempts, neon_user_id=neon.get("user_id"),
             session_issued=bool(neon.get("token")), response_status=200,
         )
-        return jsonify(login_success_payload(user, neon))
+        return jsonify(login_success_payload(r, user, neon))
     except ConfigError as e:
         log.exception("login_verify_otp: configuration error")
         return error(str(e), 500)
@@ -1614,7 +2020,35 @@ def ip_location():
     log.debug("ip_location: result=%s", result)
     return jsonify(result)
 
-
+@app.get("/api/auth/profile")
+@session_required
+def auth_profile():
+    data = g.session_user
+    image = ""
+    neon_token = data.get("neon_token")
+    if NEON_AUTH_URL and neon_token:
+        try:
+            res = requests.get(
+                f"{NEON_AUTH_URL}/get-session",
+                headers={
+                    "Authorization": f"Bearer {neon_token}",
+                    "Origin": ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "http://localhost:5173",
+                },
+                timeout=5,
+            )
+            if res.ok:
+                body = res.json() or {}
+                image = str((body.get("user") or {}).get("image") or "").strip()
+        except Exception:
+            log.debug("auth_profile: neon image lookup skipped")
+    return jsonify(
+        {
+            "ok": True,
+            "name": str(data.get("username") or "").strip(),
+            "email": str(data.get("email") or "").strip(),
+            "image": image,
+        }
+    )
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
     log.info("startup: listening on 0.0.0.0:%s", port)

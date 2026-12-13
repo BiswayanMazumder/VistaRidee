@@ -3,9 +3,10 @@ import './PreloginLandingPage.css';
 import LandingPageHeader from '../reusable_Components/LandingPageHeader';
 import RequestRide_Section from '../reusable_Components/RequestRide_Section';
 import Morewwaystosevistaride from '../reusable_Components/Morewwaystosevistaride';
-import { API_BASE_URL } from '../Components/StateTransfer';
+import { API_BASE_URL, getSession } from '../Components/StateTransfer';
+import { useNavigate } from 'react-router-dom';
 
-const API =API_BASE_URL
+const API = API_BASE_URL
 
 const DEBUG = true;
 const FETCH_WAIT_MS = 12000;
@@ -511,7 +512,12 @@ const PreloginLandingPage = () => {
         setMode(option);
         setOpen(false);
     };
-
+    const navigate = useNavigate();
+    useEffect(() => {
+        if (getSession()) {
+            navigate('/go/home');
+        }
+    })
     return (
         <div className="prelandingbody">
             <LandingPageHeader />
