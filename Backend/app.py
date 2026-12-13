@@ -21,7 +21,10 @@ from upstash_redis import Redis
 from datetime import datetime, timedelta, timezone
 
 from werkzeug.security import check_password_hash, generate_password_hash
-
+try:
+    import h3
+except ImportError:
+    h3 = None
 load_dotenv()
 
 logging.basicConfig(
@@ -1106,7 +1109,209 @@ PRICING_AIRPORTS = [
     ("Sardar Vallabhbhai Patel International", 23.0772, 72.6347),
 ]
 
+RIDE_IMG_BASE = "https://d1a3f4spazzrp4.cloudfront.net/car-types/haloProductImages/Regular/"
+SEC_TOP = "Rides we think you'll like"
+SEC_ECO = "Economy"
 
+RIDE_PRODUCT_COLUMNS = (
+    "slug", "name", "description", "seats", "section", "image_url", "tag", "is_parcel",
+    "sort_order", "base", "per_km", "per_min", "min_fare", "booking_fee",
+    "surge_sensitivity", "time_factor", "base_eta",
+)
+
+RIDE_PRODUCT_SEED = [
+    ("bike", "Bike", "Affordable 2 wheeler rides", 1, SEC_TOP,
+     RIDE_IMG_BASE + "MotorcycleOrangeYellowplate-079-0.png", None, False,
+     10, 15.0, 5.5, 0.6, 30.0, 3.0, 0.7, 0.85, 2),
+    ("auto", "Auto", "Quick auto rides", 3, SEC_TOP,
+     RIDE_IMG_BASE + "TuktukGreenYellow-003-0.png", "Faster", False,
+     20, 25.0, 9.0, 0.8, 45.0, 3.0, 0.8, 1.0, 1),
+    ("parcel_bike", "Parcel Bike", "Send packages to loved ones", 0, SEC_TOP,
+     RIDE_IMG_BASE + "MotorcycleCourier-037-0.png", None, True,
+     30, 18.0, 6.0, 0.6, 35.0, 3.0, 0.7, 0.85, 3),
+    ("parcel_scooter", "Parcel Scooter", "Send packages to loved ones", 0, SEC_TOP,
+     RIDE_IMG_BASE + "VespaCourier-298-0.png", None, True,
+     40, 18.0, 5.8, 0.6, 35.0, 3.0, 0.7, 0.9, 3),
+    ("go", "Vistaride Go", "Affordable compact AC rides", 4, SEC_ECO,
+     RIDE_IMG_BASE + "HatchbackMini-Snowflake-520.png", None, False,
+     50, 40.0, 12.0, 1.0, 80.0, 5.0, 1.0, 1.0, 3),
+    ("premier", "Premier", "Comfortable sedans, top-quality drivers", 4, SEC_ECO,
+     RIDE_IMG_BASE + "SedanComfort-Sparkles-523.png", None, False,
+     60, 55.0, 15.0, 1.3, 110.0, 7.0, 1.15, 1.0, 4),
+    ("non_ac_saver", "Non AC Saver", "Not in a rush? Save with a longer wait", 4, SEC_ECO,
+     RIDE_IMG_BASE + "HatchbackMini-433-0.png", None, False,
+     70, 35.0, 10.5, 0.9, 70.0, 4.0, 0.9, 1.0, 5),
+    ("parcel_mini_3w", "Parcel Mini 3W", "Send packages up to 50 kg", 0, SEC_ECO,
+     RIDE_IMG_BASE + "TuktukCourier-038-0.png", None, True,
+     80, 30.0, 8.0, 0.7, 60.0, 4.0, 0.8, 1.0, 2),
+    ("xl", "Vistaride XL", "Affordable rides for groups up to 6", 6, SEC_ECO,
+     RIDE_IMG_BASE + "MinivanLuggage-169-0.png", None, False,
+     90, 70.0, 19.0, 1.6, 140.0, 8.0, 1.2, 1.0, 5),
+    ("go_priority", "Go Priority", "Priority pickup", 4, SEC_ECO,
+     RIDE_IMG_BASE + "HatchbackMini-Lightning-435-0.png", None, False,
+     100, 48.0, 13.5, 1.15, 95.0, 6.0, 1.1, 1.0, 2),
+]
+
+_ride_schema_ready = False
+RIDE_TYPES_CACHE = {"ts": 0.0, "rows": None}
+RIDE_TYPES_TTL = 60  # in-process memory, seconds
+RIDE_TYPES_REDIS_KEY = "ride_types:v1"
+RIDE_TYPES_REDIS_TTL = int(os.getenv("RIDE_TYPES_REDIS_TTL") or "3600")
+RIDE_TYPES_HTTP_MAX_AGE = int(os.getenv("RIDE_TYPES_HTTP_MAX_AGE") or "300")
+
+
+def ensure_ride_schema(conn):
+    global _ride_schema_ready
+    if _ride_schema_ready:
+        return
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ride_types (
+                id BIGSERIAL PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                seats INTEGER NOT NULL DEFAULT 0,
+                section TEXT NOT NULL DEFAULT 'Economy',
+                image_url TEXT NOT NULL DEFAULT '',
+                tag TEXT,
+                is_parcel BOOLEAN NOT NULL DEFAULT FALSE,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                base DOUBLE PRECISION NOT NULL,
+                per_km DOUBLE PRECISION NOT NULL,
+                per_min DOUBLE PRECISION NOT NULL,
+                min_fare DOUBLE PRECISION NOT NULL,
+                booking_fee DOUBLE PRECISION NOT NULL,
+                surge_sensitivity DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                time_factor DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                base_eta INTEGER NOT NULL DEFAULT 3,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cols = ", ".join(RIDE_PRODUCT_COLUMNS)
+        marks = ", ".join(["%s"] * len(RIDE_PRODUCT_COLUMNS))
+        cur.executemany(
+            f"INSERT INTO ride_types ({cols}) VALUES ({marks}) ON CONFLICT (slug) DO NOTHING",
+            RIDE_PRODUCT_SEED,
+        )
+    conn.commit()
+    _ride_schema_ready = True
+
+
+def query_ride_types_from_db():
+    conn = db_connect()
+    try:
+        ensure_ride_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {', '.join(RIDE_PRODUCT_COLUMNS)} FROM ride_types "
+                "WHERE is_active ORDER BY sort_order, id"
+            )
+            return [dict(zip(RIDE_PRODUCT_COLUMNS, r)) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def load_ride_types(force=False):
+    local = RIDE_TYPES_CACHE
+    if not force and local["rows"] is not None and (time.monotonic() - local["ts"]) < RIDE_TYPES_TTL:
+        return local["rows"]
+
+    try:
+        r = get_redis()
+    except ConfigError:
+        r = None
+
+    rows = None
+    if r is not None and not force:
+        try:
+            raw = r.get(RIDE_TYPES_REDIS_KEY)
+            if raw:
+                parsed = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+                if isinstance(parsed, list) and parsed:
+                    rows = parsed
+        except Exception:
+            log.exception("ride_types: redis read failed, falling back to db")
+
+    if rows is None:
+        try:
+            rows = query_ride_types_from_db()
+        except Exception:
+            if local["rows"] is not None:
+                log.exception("ride_types: db failed, serving stale in-memory copy")
+                return local["rows"]
+            raise
+        if r is not None and rows:
+            try:
+                r.set(RIDE_TYPES_REDIS_KEY, json.dumps(rows), ex=RIDE_TYPES_REDIS_TTL)
+            except Exception:
+                log.exception("ride_types: redis write failed")
+
+    local["rows"] = rows
+    local["ts"] = time.monotonic()
+    return rows
+
+
+def get_pricing_products():
+    try:
+        rows = load_ride_types()
+    except Exception:
+        log.exception("pricing: could not load ride_types, using built-in defaults")
+        return PRICING_PRODUCTS
+    if not rows:
+        return PRICING_PRODUCTS
+    return [{**r, "id": r["slug"]} for r in rows]
+
+
+@app.get("/api/rides/types")
+def ride_types():
+    try:
+        rows = load_ride_types()
+    except ConfigError as e:
+        return error(str(e), 500)
+    except psycopg2.OperationalError:
+        log.exception("ride_types: database connection failed")
+        return error("Could not reach the database right now. Please try again.", 503)
+    except Exception:
+        log.exception("ride_types: unexpected failure")
+        return error("Could not load ride types.", 500)
+    resp = jsonify(
+        {
+            "ok": True,
+            "types": [
+                {
+                    "id": r["slug"],
+                    "name": r["name"],
+                    "desc": r["description"],
+                    "seats": r["seats"],
+                    "section": r["section"],
+                    "image": r["image_url"],
+                    "tag": r["tag"],
+                    "is_parcel": r["is_parcel"],
+                }
+                for r in rows
+            ],
+        }
+    )
+    resp.headers["Cache-Control"] = f"public, max-age={RIDE_TYPES_HTTP_MAX_AGE}"
+    return resp
+
+
+@app.post("/api/rides/types/refresh")
+def ride_types_refresh():
+    token = os.getenv("RIDE_ADMIN_TOKEN") or ""
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not token or not hmac.compare_digest(supplied.encode(), token.encode()):
+        return error("Not allowed.", 403)
+    try:
+        rows = load_ride_types(force=True)
+    except Exception:
+        log.exception("ride_types_refresh: failed")
+        return error("Could not refresh ride types.", 500)
+    return jsonify({"ok": True, "count": len(rows)})
 def pricing_city(lat, lng):
     best = None
     for name, clat, clng, mult in PRICING_CITIES:
@@ -1217,7 +1422,278 @@ def pricing_rate_limited(r, ip):
     except Exception:
         return False
 
+H3_RESOLUTION = 8               # ~0.74 km² per hex (~460m edge) for urban micro-surge
+DEMAND_WINDOW_SEC = 300         # 5-min rolling window for rider requests ("eyeballs")
+SUPPLY_TTL_SEC = 90             # Driver GPS heartbeat considered "available" for 90s
+SURGE_CACHE_TTL_SEC = 60        # Recompute published cell surge every 60s
+SURGE_PREV_TTL_SEC = 180        # Memory window for temporal EMA smoothing
+SURGE_MAX_STEP = 0.2            # Max surge delta per update tick
+SURGE_CURVE_K = 0.65            # Concavity of market-clearing curve
+TARGET_CONVERSION = 0.35        # Expected quote -> booking conversion rate
+MIN_DYNAMIC_MULT = 0.80         # MVAG 2025 permits down to 0.50 during off-peak
+DEFAULT_MAX_SURGE = 2.0         # MVAG 2025 central cap (set 1.5 for states like MH/AS)
+MIN_BILLABLE_KM = 3.0           # MVAG 2025 3 km minimum distance base
 
+
+# ---------------------------------------------------------------------------
+# 1. H3 Geospatial Indexing (v4, v3, and graceful fallback)
+# ---------------------------------------------------------------------------
+def latlng_to_cell(lat: float, lng: float, res: int = H3_RESOLUTION) -> str:
+    if h3 is not None:
+        if hasattr(h3, "latlng_to_cell"):
+            return h3.latlng_to_cell(lat, lng, res)
+        return h3.geo_to_h3(lat, lng, res)
+    # Fallback ~1 km square bucket if h3 is unavailable
+    return f"grid:{round(lat, 2)}:{round(lng, 2)}"
+
+
+def cell_neighbors(cell: str) -> list[str]:
+    if h3 is not None and not cell.startswith("grid:"):
+        ring = h3.grid_disk(cell, 1) if hasattr(h3, "grid_disk") else h3.k_ring(cell, 1)
+        return [c for c in ring if c != cell]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# 2. Telemetry Hooks (call from driver GPS socket & booking confirmation API)
+# ---------------------------------------------------------------------------
+def record_driver_heartbeat(r, driver_id: str, product_id: str, lat: float, lng: float, available: bool = True):
+    """Call every 10-30s from driver app to maintain real-time supply per H3 cell."""
+    if r is None:
+        return
+    cell = latlng_to_cell(lat, lng)
+    key = f"mp:supply:{product_id}:{cell}"
+    now_ts = time.time()
+    pipe = r.pipeline()
+    if available:
+        pipe.zadd(key, {driver_id: now_ts})
+        pipe.zremrangebyscore(key, 0, now_ts - SUPPLY_TTL_SEC)
+        pipe.expire(key, SUPPLY_TTL_SEC * 2)
+    else:
+        pipe.zrem(key, driver_id)
+    pipe.exec()
+
+
+def record_booking_conversion(r, pickup_lat: float, pickup_lng: float, product_id: str):
+    """Call when a rider confirms a quoted ride to feed the elasticity loop."""
+    if r is None:
+        return
+    cell = latlng_to_cell(pickup_lat, pickup_lng)
+    key = f"mp:books:{product_id}:{cell}"
+    now_ts = time.time()
+    pipe = r.pipeline()
+    pipe.zadd(key, {secrets.token_hex(6): now_ts})
+    pipe.zremrangebyscore(key, 0, now_ts - 900)  # 15-min window
+    pipe.expire(key, 1200)
+    pipe.exec()
+
+def record_booking_conversion_cell(r, cell: str, product_id: str):
+    if r is None:
+        return
+    key = f"mp:books:{product_id}:{cell}"
+    now_ts = time.time()
+    pipe = r.pipeline()
+    pipe.zadd(key, {secrets.token_hex(6): now_ts})
+    pipe.zremrangebyscore(key, 0, now_ts - 900)
+    pipe.expire(key, 1200)
+    pipe.exec()
+# ---------------------------------------------------------------------------
+# 3. Real-Time Marketplace State (Supply, Demand, Conversion)
+# ---------------------------------------------------------------------------
+def record_rider_eyeball(r, cell: str, fingerprint: str) -> int:
+    """Logs a unique active requester in the pickup hex over a 5-min rolling window."""
+    if r is None:
+        return 1
+    key = f"mp:demand:{cell}"
+    now_ts = time.time()
+    pipe = r.pipeline()
+    pipe.zadd(key, {fingerprint: now_ts})
+    pipe.zremrangebyscore(key, 0, now_ts - DEMAND_WINDOW_SEC)
+    pipe.zcard(key)
+    pipe.expire(key, DEMAND_WINDOW_SEC * 2)
+    _, _, count, _ = pipe.exec()
+    return int(count)
+
+
+def record_quote_impression(r, cell: str, product_id: str):
+    if r is None:
+        return
+    key = f"mp:quotes:{product_id}:{cell}"
+    now_ts = time.time()
+    pipe = r.pipeline()
+    pipe.zadd(key, {secrets.token_hex(6): now_ts})
+    pipe.zremrangebyscore(key, 0, now_ts - 900)
+    pipe.expire(key, 1200)
+    pipe.exec()
+
+
+def _cell_supply_demand(r, cell: str, product_id: str, env_pressure: float) -> tuple[float, float]:
+    """
+    Returns (effective_demand, effective_supply) for a cell & product.
+    Uses Bayesian priors so sparse/cold-start cells degrade gracefully instead of spiking.
+    """
+    now_ts = time.time()
+    live_demand = 0.0
+    live_supply = 0.0
+
+    if r is not None:
+        pipe = r.pipeline()
+        pipe.zcount(f"mp:demand:{cell}", now_ts - DEMAND_WINDOW_SEC, "+inf")
+        pipe.zcount(f"mp:supply:{product_id}:{cell}", now_ts - SUPPLY_TTL_SEC, "+inf")
+        d_cnt, s_cnt = pipe.exec()
+        live_demand = float(d_cnt)
+        live_supply = float(s_cnt)
+
+    # Prior baseline (used when live fleet telemetry is still sparse).
+    # env_pressure > 1.0 during rain/rush-hour/events shifts expected demand up and supply down.
+    prior_demand = 3.0 * env_pressure
+    prior_supply = 3.5 / max(0.7, math.sqrt(env_pressure))
+
+    # Blend live telemetry with priors; as live counts grow, priors become negligible.
+    effective_demand = live_demand + prior_demand
+    effective_supply = live_supply + prior_supply
+    return effective_demand, effective_supply
+
+
+def _conversion_damping(r, cell: str, product_id: str) -> float:
+    """
+    Feedback loop: if conversion collapses while surging, reduce surge excess
+    so the marketplace settles at the true clearing price.
+    """
+    if r is None:
+        return 1.0
+    now_ts = time.time()
+    pipe = r.pipeline()
+    pipe.zcount(f"mp:quotes:{product_id}:{cell}", now_ts - 900, "+inf")
+    pipe.zcount(f"mp:books:{product_id}:{cell}", now_ts - 900, "+inf")
+    quotes, books = pipe.exec()
+    if quotes < 10:
+        return 1.0
+    conv_rate = books / float(quotes)
+    if conv_rate >= TARGET_CONVERSION:
+        return 1.0
+    # Smoothly damp surge excess down to 50% if riders are abandoning quotes
+    return max(0.5, conv_rate / TARGET_CONVERSION)
+
+
+def _ratio_to_multiplier(ratio: float, max_surge: float, min_mult: float) -> float:
+    """
+    Market-clearing curve:
+      - ratio < 0.75: oversupply -> off-peak dynamic discount down to min_mult
+      - 0.75 <= ratio <= 1.05: balanced -> 1.0x
+      - ratio > 1.05: shortage -> concave curve asymptotically approaching max_surge
+    """
+    if ratio < 0.75:
+        discount = (0.75 - ratio) * 0.4
+        return max(min_mult, 1.0 - discount)
+    if ratio <= 1.05:
+        return 1.0
+    excess = ratio - 1.05
+    return 1.0 + (max_surge - 1.0) * (1.0 - math.exp(-SURGE_CURVE_K * excess))
+
+
+def compute_h3_surge(
+    r,
+    pickup_cell: str,
+    product_id: str,
+    env_pressure: float,
+    surge_sensitivity: float,
+    max_surge: float = DEFAULT_MAX_SURGE,
+    min_mult: float = MIN_DYNAMIC_MULT,
+) -> tuple[float, float, float]:
+    """
+    Computes spatially & temporally smoothed surge multiplier for (pickup_cell, product_id).
+    Returns: (multiplier, demand_supply_ratio, local_supply_density)
+    """
+    cache_key = f"mp:surge:{product_id}:{pickup_cell}"
+    prev_key = f"mp:surge_prev:{product_id}:{pickup_cell}"
+
+    # Fast path: serve 60s cached surge snapshot (matches Uber's periodic tick model)
+    if r is not None:
+        cached = r.get(cache_key)
+        if cached:
+            obj = json.loads(cached)
+            return obj["mult"], obj["ratio"], obj["supply"]
+
+    # Center cell + ring-1 neighbors for spatial smoothing
+    c_dem, c_sup = _cell_supply_demand(r, pickup_cell, product_id, env_pressure)
+    c_ratio = c_dem / max(0.5, c_sup)
+    c_mult = _ratio_to_multiplier(c_ratio, max_surge, min_mult)
+
+    neighbors = cell_neighbors(pickup_cell)
+    if neighbors:
+        n_mults = []
+        n_sup_total = 0.0
+        for n_cell in neighbors:
+            nd, ns = _cell_supply_demand(r, n_cell, product_id, env_pressure)
+            n_mults.append(_ratio_to_multiplier(nd / max(0.5, ns), max_surge, min_mult))
+            n_sup_total += ns
+        # 55% center hex + 45% ring-1 average removes sharp hexagon boundary jumps
+        spatial_mult = 0.55 * c_mult + 0.45 * (sum(n_mults) / len(n_mults))
+        effective_supply = c_sup + 0.35 * n_sup_total
+    else:
+        spatial_mult = c_mult
+        effective_supply = c_sup
+
+    # Apply product elasticity & quote-to-book conversion feedback
+    damping = _conversion_damping(r, pickup_cell, product_id)
+    if spatial_mult > 1.0:
+        target_mult = 1.0 + (spatial_mult - 1.0) * surge_sensitivity * damping
+    else:
+        target_mult = spatial_mult
+
+    # Temporal smoothing (EMA) + step-size clamp to prevent jarring price flicker
+    if r is not None:
+        prev_raw = r.get(prev_key)
+        if prev_raw is not None:
+            prev_mult = float(prev_raw)
+            ema_mult = 0.6 * target_mult + 0.4 * prev_mult
+            target_mult = max(prev_mult - SURGE_MAX_STEP, min(prev_mult + SURGE_MAX_STEP, ema_mult))
+
+    final_mult = round(max(min_mult, min(max_surge, target_mult)), 1)
+
+    if r is not None:
+        pipe = r.pipeline()
+        pipe.set(
+            cache_key,
+            json.dumps({"mult": final_mult, "ratio": round(c_ratio, 2), "supply": round(effective_supply, 2)}),
+            ex=SURGE_CACHE_TTL_SEC,
+        )
+        pipe.set(prev_key, str(final_mult), ex=SURGE_PREV_TTL_SEC)
+        pipe.exec()
+
+    return final_mult, round(c_ratio, 2), round(effective_supply, 2)
+
+
+def compute_od_adjustment(r, drop_cell: str, product_id: str, distance_km: float, env_pressure: float) -> float:
+    """
+    Uber Upfront Pricing Origin-Destination factor:
+      - Dropping into a low-demand dead zone on a long trip -> small deadhead premium (up to +8%)
+      - Dropping into a high-demand zone -> small liquidity credit (up to -5%)
+    """
+    if distance_km < 4.0:
+        return 1.0
+    d_dem, d_sup = _cell_supply_demand(r, drop_cell, product_id, env_pressure)
+    drop_ratio = d_dem / max(0.5, d_sup)
+    if drop_ratio < 0.55:
+        return round(1.0 + min(0.08, (0.55 - drop_ratio) * 0.2), 3)
+    if drop_ratio > 1.4:
+        return round(1.0 - min(0.05, (drop_ratio - 1.4) * 0.04), 3)
+    return 1.0
+
+
+def estimate_pickup_eta_min(base_eta: int, supply_density: float, traffic_ratio: float) -> int:
+    """
+    Spatial dispatch queueing approximation: pickup distance scales with 1 / sqrt(driver_density).
+    """
+    density_factor = math.sqrt(5.0 / max(1.0, supply_density))
+    eta = base_eta * density_factor * max(1.0, min(1.8, traffic_ratio))
+    return max(2, min(25, int(round(eta))))
+
+
+# ---------------------------------------------------------------------------
+# 4. Upgraded Flask Endpoint
+# ---------------------------------------------------------------------------
 @app.post("/api/pricing/quote")
 def pricing_quote():
     data = request.get_json(silent=True) or {}
@@ -1263,32 +1739,25 @@ def pricing_quote():
         f"{ip}|{request.headers.get('User-Agent', '')}".encode()
     ).hexdigest()[:16]
 
+    # Map pickup and dropoff to H3 hexagons
+    pickup_cell = latlng_to_cell(p[0], p[1])
+    drop_cell = latlng_to_cell(d[0], d[1])
+    active_eyeballs = record_rider_eyeball(r, pickup_cell, fingerprint)
+
+    # Environmental context acts ONLY as a prior when live driver telemetry is sparse,
+    # and as human-readable context for why supply/demand is imbalanced.
     now = datetime.now(IST)
-    time_surge, time_reason = pricing_time_surge(now)
+    time_s, time_reason = pricing_time_surge(now)
     weather = pricing_weather(p[0], p[1])
-    weather_surge, weather_reason = pricing_weather_surge(weather)
-    active, demand_ratio = pricing_demand(r, p[0], p[1], fingerprint)
-    demand_surge = round(min(0.6, max(0.0, (demand_ratio - 1.0) * 0.2)), 2)
-    event_surge = 0.15 if now.strftime("%Y-%m-%d") in PRICING_EVENT_DATES else 0.0
-
-    raw_surge = 1.0 + time_surge + weather_surge + demand_surge + event_surge
-    surge = min(PRICING_MAX_SURGE, max(1.0, raw_surge))
-    surge = math.floor(surge * 10 + 0.5) / 10
-
-    reasons = []
-    if time_reason:
-        reasons.append(time_reason)
-    if weather_reason:
-        reasons.append(weather_reason)
-    if demand_surge > 0:
-        reasons.append("High demand in your area")
-    if event_surge > 0:
-        reasons.append("Festival or high-demand day")
+    weather_s, weather_reason = pricing_weather_surge(weather)
+    event_s = 0.15 if now.strftime("%Y-%m-%d") in PRICING_EVENT_DATES else 0.0
+    env_pressure = 1.0 + time_s + weather_s + event_s
 
     city_name, city_mult = pricing_city(p[0], p[1])
     airport = pricing_airport(p[0], p[1]) or pricing_airport(d[0], d[1])
     airport_fee = PRICING_AIRPORT_FEE if airport else 0.0
 
+    # Traffic classification + route congestion uncertainty risk
     traffic_ratio = traffic_s / free_s
     if traffic_ratio >= 1.5:
         traffic_level = "heavy"
@@ -1297,37 +1766,72 @@ def pricing_quote():
     else:
         traffic_level = "light"
 
-    demand_eta = min(6, int(max(0.0, demand_ratio - 1.0) * 2))
-    weather_eta = 2 if weather_surge >= 0.25 else (1 if weather_surge > 0 else 0)
+    # Regulatory cap (override per city/state if needed, e.g., 1.5 in Maharashtra)
+    state_max_surge = min(PRICING_MAX_SURGE, DEFAULT_MAX_SURGE)
+
+    # MVAG 2025 minimum 3 km billable distance rule
+    billable_km = max(distance_km, MIN_BILLABLE_KM)
+    near_km = min(billable_km, 20.0)
+    far_km = max(0.0, billable_km - 20.0)
 
     rides = []
-    for prod in PRICING_PRODUCTS:
-        eff = round(1.0 + (surge - 1.0) * prod["surge_sensitivity"], 2)
-        eff = min(eff, PRICING_MAX_SURGE)
+    headline_surge = 0.0
+    headline_ratio = 0.0
+
+    for prod in get_pricing_products():
+        pid = prod["id"]
+        record_quote_impression(r, pickup_cell, pid)
+
+        # 1. Per-product H3 smoothed supply-demand multiplier
+        eff_surge, ds_ratio, supply_density = compute_h3_surge(
+            r=r,
+            pickup_cell=pickup_cell,
+            product_id=pid,
+            env_pressure=env_pressure,
+            surge_sensitivity=prod["surge_sensitivity"],
+            max_surge=state_max_surge,
+            min_mult=MIN_DYNAMIC_MULT,
+        )
+
+        # 2. Upfront route O-D liquidity adjustment
+        od_factor = compute_od_adjustment(r, drop_cell, pid, distance_km, env_pressure)
+
+        # Combine multiplier + O-D factor while strictly honoring legal bounds
+        upfront_mult = max(MIN_DYNAMIC_MULT, min(state_max_surge, round(eff_surge * od_factor, 2)))
+
+        headline_surge = max(headline_surge, eff_surge)
+        headline_ratio = max(headline_ratio, ds_ratio)
+
+        # 3. Upfront fare calculation
         minutes = (traffic_s / 60.0) * prod["time_factor"]
-        near_km = min(distance_km, 20.0)
-        far_km = max(0.0, distance_km - 20.0)
         distance_charge = prod["per_km"] * (near_km + 0.85 * far_km)
         time_charge = prod["per_min"] * minutes
         metered = (prod["base"] + distance_charge + time_charge) * city_mult
-        surged = metered * eff
+
+        dynamic_metered = metered * upfront_mult
         floor_fare = prod["min_fare"] * city_mult
-        final_metered = max(surged, floor_fare)
+        final_metered = max(dynamic_metered, floor_fare)
+
         subtotal = final_metered + prod["booking_fee"] + airport_fee + toll
         gst = subtotal * PRICING_GST_RATE
         total = subtotal + gst
+
+        eta_min = estimate_pickup_eta_min(prod["base_eta"], supply_density, traffic_ratio)
+
         rides.append(
             {
-                "id": prod["id"],
+                "id": pid,
                 "fare": round(total, 2),
-                "pickup_eta_min": prod["base_eta"] + demand_eta + weather_eta,
-                "surge_multiplier": eff,
+                "pickup_eta_min": eta_min,
+                "surge_multiplier": eff_surge,
+                "upfront_multiplier": upfront_mult,
                 "breakdown": {
                     "base": round(prod["base"] * city_mult, 2),
                     "distance": round(distance_charge * city_mult, 2),
                     "time": round(time_charge * city_mult, 2),
-                    "surge": round(surged - metered, 2),
-                    "minimum_fare_adjustment": round(max(0.0, floor_fare - surged), 2),
+                    "surge": round(dynamic_metered - metered, 2),
+                    "od_factor": od_factor,
+                    "minimum_fare_adjustment": round(max(0.0, floor_fare - dynamic_metered), 2),
                     "booking_fee": prod["booking_fee"],
                     "airport_fee": airport_fee,
                     "toll": round(toll, 2),
@@ -1335,6 +1839,19 @@ def pricing_quote():
                 },
             }
         )
+    if not rides:
+        headline_surge, headline_ratio = 1.0, 1.0
+    reasons = []
+    if headline_ratio > 1.15:
+        reasons.append("High rider demand relative to nearby drivers")
+    if time_reason and headline_surge > 1.0:
+        reasons.append(time_reason)
+    if weather_reason and headline_surge > 1.0:
+        reasons.append(weather_reason)
+    if event_s > 0 and headline_surge > 1.0:
+        reasons.append("High demand due to local event or festival")
+    if headline_surge < 1.0:
+        reasons.append("Off-peak discount applied")
 
     quote_id = secrets.token_urlsafe(9)
     valid_until = int(time.time()) + PRICING_QUOTE_TTL
@@ -1351,18 +1868,21 @@ def pricing_quote():
             "traffic": traffic_level,
             "city": city_name,
             "airport": airport,
+            "pickup_h3": pickup_cell,
+            "drop_h3": drop_cell,
         },
         "surge": {
-            "multiplier": surge,
-            "level": "high" if surge >= 1.5 else ("moderate" if surge > 1.0 else "normal"),
+            "multiplier": headline_surge,
+            "level": (
+                "high" if headline_surge >= 1.5
+                else "moderate" if headline_surge > 1.0
+                else "discounted" if headline_surge < 1.0
+                else "normal"
+            ),
+            "demand_supply_ratio": headline_ratio,
+            "factors": {"time": time_s, "weather": weather_s, "event": event_s},
             "reasons": reasons,
-            "factors": {
-                "time": time_surge,
-                "weather": weather_surge,
-                "demand": demand_surge,
-                "event": event_surge,
-            },
-            "active_requesters": round(active, 1),
+            "active_requesters": active_eyeballs,
         },
         "weather": (
             {
@@ -1379,14 +1899,16 @@ def pricing_quote():
 
     if r is not None:
         try:
-            r.set(f"pricing:quote:{quote_id}", json.dumps({**payload, "locked": True}), ex=PRICING_QUOTE_TTL)
+            r.set(
+                f"pricing:quote:{quote_id}",
+                json.dumps({**payload, "locked": True}),
+                ex=PRICING_QUOTE_TTL,
+            )
             payload["locked"] = True
         except Exception:
             log.exception("pricing: could not store quote")
 
     return jsonify(payload)
-
-
 @app.get("/api/pricing/quote/<quote_id>")
 def pricing_quote_lookup(quote_id):
     if not re.fullmatch(r"[A-Za-z0-9_\-]{8,32}", quote_id):
@@ -1405,7 +1927,44 @@ def pricing_quote_lookup(quote_id):
     except ValueError:
         return error("This price has expired. Please search again.", 404)
     return jsonify(data)
+@app.post("/api/driver/heartbeat")
+@session_required
+def driver_heartbeat():
+    data = request.get_json(silent=True) or {}
+    c = valid_coords(data.get("lat"), data.get("lng"))
+    product_id = str(data.get("product_id") or "").strip()
+    if not c or not product_id:
+        return error("lat, lng and product_id are required.")
+    try:
+        r = get_redis()
+    except ConfigError:
+        r = None
+    record_driver_heartbeat(
+        r, str(g.session_user["user_id"]), product_id, c[0], c[1],
+        bool(data.get("available", True)),
+    )
+    return jsonify({"ok": True})
 
+
+@app.post("/api/pricing/quote/<quote_id>/confirm")
+@session_required
+def pricing_quote_confirm(quote_id):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{8,32}", quote_id):
+        return error("Invalid quote id.")
+    ride_id = str((request.get_json(silent=True) or {}).get("ride_id") or "").strip()
+    try:
+        r = get_redis()
+        raw = r.get(f"pricing:quote:{quote_id}")
+    except Exception:
+        log.exception("confirm: redis failed")
+        return error("Could not confirm right now.", 502)
+    if not raw:
+        return error("This price has expired. Please search again.", 404)
+    quote = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    cell = (quote.get("route") or {}).get("pickup_h3")
+    if cell and ride_id:
+        record_booking_conversion_cell(r, cell, ride_id)
+    return jsonify({"ok": True})
 
 @app.get("/api/health")
 def health():

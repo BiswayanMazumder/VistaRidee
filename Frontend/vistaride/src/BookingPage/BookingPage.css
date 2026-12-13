@@ -889,3 +889,5 @@
         bottom: 36px;
     }
 }
+.vr-section { font-size: 18px; font-weight: 700; margin: 16px 0 4px; }
+.vr-ride-icon img { width: 72px; height: auto; object-fit: contain; display: block; }

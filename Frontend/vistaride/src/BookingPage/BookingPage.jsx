@@ -77,6 +77,7 @@ const formatTime = (date) =>
 
 const PlaceInput = ({ value, onChange, onSelect, placeholder, iconClass, bias }) => {
   const [suggestions, setSuggestions] = useState([])
+  const [rideTypes, setRideTypes] = useState([])
   const [open, setOpen] = useState(false)
   const tokenRef = useRef(null)
   const serviceRef = useRef(null)
@@ -258,7 +259,19 @@ const BookingPage = () => {
   useEffect(() => {
     document.title = 'Request a ride with Vistaride'
   }, [])
-
+  const [rideTypes, setRideTypes] = useState([])
+  useEffect(() => {
+    let cancelled = false
+    fetch(`${API_BASE}/api/rides/types`)
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled && d.ok && d.types && d.types.length) setRideTypes(d.types)
+      })
+      .catch((e) => console.error('Ride types load error:', e))
+    return () => {
+      cancelled = true
+    }
+  }, [])
   useEffect(() => {
     let cancelled = false
     loadMaps()
@@ -295,7 +308,7 @@ const BookingPage = () => {
           const parts = results[0].formatted_address.split(',')
           return parts.slice(0, 2).join(',').trim()
         }
-      } catch (e) {}
+      } catch (e) { }
       return 'Current location'
     }
 
@@ -343,7 +356,7 @@ const BookingPage = () => {
           setPickupText((prev) => prev || label)
         }
       },
-      () => {},
+      () => { },
       { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
     )
 
@@ -451,7 +464,8 @@ const BookingPage = () => {
       if (!res.ok || !quote.ok) throw new Error(quote.error || 'Could not get prices')
 
       const now = new Date()
-      const list = RIDE_TYPES.map((ride) => {
+      const catalog = rideTypes.length ? rideTypes : RIDE_TYPES
+      const list = catalog.map((ride) => {
         const q = quote.rides.find((x) => x.id === ride.id)
         if (!q) return null
         return {
@@ -475,7 +489,7 @@ const BookingPage = () => {
         validUntil: quote.valid_until,
       })
       setRides(list)
-      setSelectedId('go')
+      setSelectedId(list[0].id)
     } catch (e) {
       console.error('Route error:', e)
       setError('Could not fetch route: ' + (e && e.message ? e.message : 'unknown error'))
@@ -556,29 +570,37 @@ const BookingPage = () => {
               )}
             </div>
             <div className="vr-rides-list">
-              {rides.map((ride) => (
-                <div
-                  key={ride.id}
-                  className={ride.id === selectedId ? 'vr-ride vr-ride-active' : 'vr-ride'}
-                  onClick={() => {
-                    setSelectedId(ride.id)
-                    setRequested(false)
-                  }}
-                >
-                  <div className="vr-ride-icon">{ride.icon}</div>
-                  <div className="vr-ride-info">
-                    <div className="vr-ride-name">
-                      {ride.name} <span className="vr-seats">👤 {ride.seats}</span>
+              {rides.map((ride, i) => {
+                const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
+                return (
+                  <React.Fragment key={ride.id}>
+                    {showSection && <h3 className="vr-section">{ride.section}</h3>}
+                    <div
+                      className={ride.id === selectedId ? 'vr-ride vr-ride-active' : 'vr-ride'}
+                      onClick={() => {
+                        setSelectedId(ride.id)
+                        setRequested(false)
+                      }}
+                    >
+                      <div className="vr-ride-icon">
+                        {ride.image ? <img src={ride.image} alt="" loading="lazy" /> : ride.icon}
+                      </div>
+                      <div className="vr-ride-info">
+                        <div className="vr-ride-name">
+                          {ride.name}
+                          {ride.seats > 0 && <span className="vr-seats"> 👤 {ride.seats}</span>}
+                        </div>
+                        <div className="vr-ride-price-m">₹{ride.fare.toFixed(2)}</div>
+                        <div className="vr-ride-time">
+                          {formatTime(ride.arrival)} · {ride.pickupEta} min
+                        </div>
+                        {ride.tag ? <span className="vr-tag">⚡ {ride.tag}</span> : <div className="vr-ride-desc">{ride.desc}</div>}
+                      </div>
+                      <div className="vr-ride-price">₹{ride.fare.toFixed(2)}</div>
                     </div>
-                    <div className="vr-ride-price-m">₹{ride.fare.toFixed(2)}</div>
-                    <div className="vr-ride-time">
-                      {formatTime(ride.arrival)} · {ride.pickupEta} min
-                    </div>
-                    {ride.tag ? <span className="vr-tag">⚡ {ride.tag}</span> : <div className="vr-ride-desc">{ride.desc}</div>}
-                  </div>
-                  <div className="vr-ride-price">₹{ride.fare.toFixed(2)}</div>
-                </div>
-              ))}
+                  </React.Fragment>
+                )
+              })}
             </div>
             <div className="vr-requestbar">
               <div className="vr-pay">
