@@ -1267,6 +1267,7 @@ def get_pricing_products():
 
 
 @app.get("/api/rides/types")
+@session_required
 def ride_types():
     try:
         rows = load_ride_types()
@@ -1296,7 +1297,7 @@ def ride_types():
             ],
         }
     )
-    resp.headers["Cache-Control"] = f"public, max-age={RIDE_TYPES_HTTP_MAX_AGE}"
+    resp.headers["Cache-Control"] = f"private, max-age={RIDE_TYPES_HTTP_MAX_AGE}"
     return resp
 
 
@@ -1695,6 +1696,7 @@ def estimate_pickup_eta_min(base_eta: int, supply_density: float, traffic_ratio:
 # 4. Upgraded Flask Endpoint
 # ---------------------------------------------------------------------------
 @app.post("/api/pricing/quote")
+@session_required
 def pricing_quote():
     data = request.get_json(silent=True) or {}
     pickup = data.get("pickup") or {}
@@ -1910,6 +1912,7 @@ def pricing_quote():
 
     return jsonify(payload)
 @app.get("/api/pricing/quote/<quote_id>")
+@session_required
 def pricing_quote_lookup(quote_id):
     if not re.fullmatch(r"[A-Za-z0-9_\-]{8,32}", quote_id):
         return error("Invalid quote id.")

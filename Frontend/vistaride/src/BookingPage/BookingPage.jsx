@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
 import './BookingPage.css'
 import BookingPageHeader from './BookingPageHeader'
-import { API_BASE_URL } from '../Components/StateTransfer'
+import { API_BASE_URL, apiGet, apiPost } from '../Components/StateTransfer'
 
 const API_KEY = process.env.REACT_APP_GOOGLE_MAPS_API_KEY
 
@@ -262,10 +262,9 @@ const BookingPage = () => {
   const [rideTypes, setRideTypes] = useState([])
   useEffect(() => {
     let cancelled = false
-    fetch(`${API_BASE}/api/rides/types`)
-      .then((r) => r.json())
+    apiGet('/api/rides/types')
       .then((d) => {
-        if (!cancelled && d.ok && d.types && d.types.length) setRideTypes(d.types)
+        if (!cancelled && d.types && d.types.length) setRideTypes(d.types)
       })
       .catch((e) => console.error('Ride types load error:', e))
     return () => {
@@ -449,19 +448,13 @@ const BookingPage = () => {
       const freeSeconds = leg.duration.value
       const trafficSeconds = leg.duration_in_traffic ? leg.duration_in_traffic.value : freeSeconds
 
-      const res = await fetch(`${API_BASE}/api/pricing/quote`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          pickup: { lat: pickup.lat, lng: pickup.lng },
-          drop: { lat: drop.lat, lng: drop.lng },
-          distance_m: leg.distance.value,
-          duration_s: freeSeconds,
-          traffic_duration_s: trafficSeconds,
-        }),
+      const quote = await apiPost('/api/pricing/quote', {
+        pickup: { lat: pickup.lat, lng: pickup.lng },
+        drop: { lat: drop.lat, lng: drop.lng },
+        distance_m: leg.distance.value,
+        duration_s: freeSeconds,
+        traffic_duration_s: trafficSeconds,
       })
-      const quote = await res.json()
-      if (!res.ok || !quote.ok) throw new Error(quote.error || 'Could not get prices')
 
       const now = new Date()
       const catalog = rideTypes.length ? rideTypes : RIDE_TYPES
