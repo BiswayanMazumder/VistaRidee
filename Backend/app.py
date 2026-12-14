@@ -282,10 +282,16 @@ def db_connect():
         raise ConfigError("DATABASE_URL is not configured.")
     return psycopg2.connect(url, connect_timeout=10)
 
-
+def tables_exist(conn, *names):        # ADD THIS WHOLE FUNCTION
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT bool_and(to_regclass(t) IS NOT NULL) FROM unnest(%s::text[]) AS t",
+            (list(names),),
+        )
+        return cur.fetchone()[0]
 def ensure_schema(conn):
     global _schema_ready
-    if _schema_ready:
+    if _schema_ready and tables_exist(conn, "app_users"):
         return
     with conn.cursor() as cur:
         cur.execute(
@@ -360,7 +366,7 @@ LOGIN_LOG_COLUMNS = (
 
 def ensure_login_schema(conn):
     global _login_schema_ready
-    if _login_schema_ready:
+    if _login_schema_ready and tables_exist(conn, "app_users", "user_devices", "login_logs"):
         return
     ensure_schema(conn)
     with conn.cursor() as cur:
@@ -2621,6 +2627,909 @@ def auth_profile():
             "user_type": data.get("user_type", "rider"),
             "image": image,
         }
+    )
+from datetime import date
+from cryptography.fernet import Fernet
+from flask import Response
+
+ONBOARDING_DOC_TYPES = ("license", "insurance", "rc", "puc")
+ONBOARDING_MAX_FILE_BYTES = 5 * 1024 * 1024
+ONBOARDING_LOCKED_STATUSES = ("under_review", "approved", "active")
+ONBOARDING_DRAFT_LIMIT = int(os.getenv("ONBOARDING_DRAFT_LIMIT") or "120")
+ONBOARDING_UPLOAD_LIMIT = int(os.getenv("ONBOARDING_UPLOAD_LIMIT") or "20")
+_onboarding_schema_ready = False
+
+ONBOARDING_CITIES = [
+    "Ahmedabad", "Bengaluru", "Bhopal", "Chandigarh", "Chennai", "Coimbatore", "Delhi NCR",
+    "Hyderabad", "Indore", "Jaipur", "Kochi", "Kolkata", "Lucknow", "Mumbai", "Nagpur",
+    "Pune", "Surat", "Visakhapatnam",
+]
+
+ONBOARDING_STATES = [
+    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh", "Goa", "Gujarat",
+    "Haryana", "Himachal Pradesh", "Jharkhand", "Karnataka", "Kerala", "Madhya Pradesh",
+    "Maharashtra", "Manipur", "Meghalaya", "Mizoram", "Nagaland", "Odisha", "Punjab",
+    "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh",
+    "Uttarakhand", "West Bengal", "Andaman and Nicobar Islands", "Chandigarh",
+    "Dadra and Nagar Haveli and Daman and Diu", "Delhi", "Jammu and Kashmir", "Ladakh",
+    "Lakshadweep", "Puducherry",
+]
+
+ONBOARDING_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z .'-]*$")
+ONBOARDING_PHONE_RE = re.compile(r"^[6-9]\d{9}$")
+ONBOARDING_REFERRAL_RE = re.compile(r"^[A-Z0-9]{4,12}$")
+ONBOARDING_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .\-/()]*$")
+ONBOARDING_PLATE_RE = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{4}$")
+ONBOARDING_BH_RE = re.compile(r"^\d{2}BH\d{4}[A-Z]{1,2}$")
+ONBOARDING_DL_RE = re.compile(r"^[A-Z]{2}\d{2}(19|20)\d{2}\d{7}$")
+
+ONBOARDING_WRITABLE = {
+    "status", "current_step", "full_name", "email", "phone", "city", "referral",
+    "vehicle_type", "vehicle_model", "plate", "terms_accepted", "account_completed",
+    "documents_completed", "aadhaar_enc", "aadhaar_last4", "dob", "license_number",
+    "issuing_state", "consent_check", "consent_rights", "consent_electronic", "signature",
+    "consented_at", "consent_ip", "background_completed", "training_watched",
+    "app_downloaded", "review_note", "submitted_at", "reviewed_at",
+}
+
+_VERHOEFF_D = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+    [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+    [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+    [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+]
+
+_VERHOEFF_P = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 5, 7, 6, 2, 8, 3, 0, 9, 4], [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+    [8, 9, 1, 6, 0, 4, 3, 5, 2, 7], [9, 4, 5, 3, 1, 2, 6, 8, 7, 0], [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+    [2, 7, 9, 3, 8, 0, 6, 4, 1, 5], [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+]
+
+
+def verhoeff_valid(num):
+    c = 0
+    for i, ch in enumerate(reversed(num)):
+        c = _VERHOEFF_D[c][_VERHOEFF_P[i % 8][int(ch)]]
+    return c == 0
+
+
+def onboarding_years_ago(n):
+    today = datetime.now(IST).date()
+    try:
+        return today.replace(year=today.year - n)
+    except ValueError:
+        return today.replace(year=today.year - n, day=28)
+
+
+def normalize_person_name(value):
+    return " ".join(str(value or "").split()).lower()
+
+
+def ensure_onboarding_schema(conn):
+    global _onboarding_schema_ready
+    if _onboarding_schema_ready and tables_exist(conn, "app_users", "driver_onboarding", "driver_documents"):
+        return
+    ensure_schema(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS driver_onboarding (
+                user_id BIGINT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'in_progress',
+                current_step INTEGER NOT NULL DEFAULT 0,
+                full_name TEXT,
+                email TEXT,
+                phone TEXT,
+                city TEXT,
+                referral TEXT,
+                vehicle_type TEXT,
+                vehicle_model TEXT,
+                plate TEXT,
+                terms_accepted BOOLEAN NOT NULL DEFAULT FALSE,
+                account_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                documents_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                aadhaar_enc TEXT,
+                aadhaar_last4 TEXT,
+                dob DATE,
+                license_number TEXT,
+                issuing_state TEXT,
+                consent_check BOOLEAN NOT NULL DEFAULT FALSE,
+                consent_rights BOOLEAN NOT NULL DEFAULT FALSE,
+                consent_electronic BOOLEAN NOT NULL DEFAULT FALSE,
+                signature TEXT,
+                consented_at TIMESTAMPTZ,
+                consent_ip TEXT,
+                background_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                training_watched BOOLEAN NOT NULL DEFAULT FALSE,
+                app_downloaded BOOLEAN NOT NULL DEFAULT FALSE,
+                review_note TEXT,
+                submitted_at TIMESTAMPTZ,
+                reviewed_at TIMESTAMPTZ,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS driver_documents (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                doc_type TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                content_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                content BYTEA NOT NULL,
+                status TEXT NOT NULL DEFAULT 'uploaded',
+                review_note TEXT,
+                uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (user_id, doc_type)
+            )
+            """
+        )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_driver_onboarding_plate ON driver_onboarding (plate)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_driver_onboarding_license ON driver_onboarding (license_number)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_driver_onboarding_status ON driver_onboarding (status, submitted_at)")
+    conn.commit()
+    _onboarding_schema_ready = True
+
+
+def onboarding_conn():
+    conn = db_connect()
+    try:
+        ensure_onboarding_schema(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def onboarding_endpoint(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        conn = None
+        try:
+            conn = onboarding_conn()
+            return fn(conn, *args, **kwargs)
+        except ConfigError as e:
+            log.exception("onboarding: configuration error")
+            if conn:
+                conn.rollback()
+            return error(str(e), 500)
+        except psycopg2.errors.UniqueViolation:
+            log.exception("onboarding: unique violation")
+            if conn:
+                conn.rollback()
+            return error("Some of these details are already linked to another driver.", 409)
+        except psycopg2.OperationalError:
+            log.exception("onboarding: database connection failed")
+            return error("Could not reach the database right now. Please try again.", 503)
+        except Exception:
+            log.exception("onboarding: unexpected failure")
+            if conn:
+                conn.rollback()
+            return error("Something went wrong. Please try again.", 500)
+        finally:
+            if conn:
+                conn.close()
+
+    return wrapper
+
+
+def driver_required(fn):
+    @wraps(fn)
+    @session_required
+    def wrapper(*args, **kwargs):
+        if g.session_user.get("user_type") != "driver":
+            return error("Only driver accounts can use onboarding.", 403)
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def onboarding_user():
+    user = g.session_user
+    return int(user["user_id"]), str(user.get("email") or "")
+
+
+def onboarding_rate_limited(bucket, user_id, limit):
+    try:
+        r = get_redis()
+    except ConfigError:
+        return False
+    key = f"onboarding:rl:{bucket}:{user_id}:{int(time.time() // 60)}"
+    try:
+        count = r.incr(key)
+        if count == 1:
+            r.expire(key, 90)
+        return count > limit
+    except Exception:
+        return False
+
+
+def onboarding_fernet():
+    key = os.getenv("AADHAAR_ENC_KEY")
+    if not key:
+        raise ConfigError("AADHAAR_ENC_KEY is not configured.")
+    try:
+        return Fernet(key.encode())
+    except (ValueError, TypeError):
+        raise ConfigError("AADHAAR_ENC_KEY is invalid.")
+
+
+def encrypt_aadhaar(digits):
+    return onboarding_fernet().encrypt(digits.encode()).decode()
+
+
+def aadhaar_error(digits):
+    if len(digits) != 12:
+        return "Aadhaar number must be 12 digits"
+    if digits[0] in "01":
+        return "Aadhaar number cannot start with 0 or 1"
+    if not verhoeff_valid(digits):
+        return "This Aadhaar number is not valid"
+    return ""
+
+
+def fetch_onboarding(cur, user_id):
+    cur.execute("SELECT * FROM driver_onboarding WHERE user_id = %s", (user_id,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    return dict(zip([c[0] for c in cur.description], row))
+
+
+def fetch_documents(cur, user_id):
+    cur.execute(
+        """
+        SELECT doc_type, file_name, content_type, size_bytes, status, review_note, uploaded_at
+        FROM driver_documents WHERE user_id = %s
+        """,
+        (user_id,),
+    )
+    docs = {}
+    for doc_type, name, content_type, size, status, note, uploaded_at in cur.fetchall():
+        docs[doc_type] = serialize_document(name, content_type, size, status, note, uploaded_at)
+    return docs
+
+
+def serialize_document(name, content_type, size, status, note, uploaded_at):
+    return {
+        "name": name,
+        "contentType": content_type,
+        "size": size,
+        "status": status,
+        "reviewNote": note or "",
+        "uploadedAt": uploaded_at.isoformat() if uploaded_at else None,
+    }
+
+
+def save_onboarding(cur, user_id, email, fields):
+    cur.execute(
+        "INSERT INTO driver_onboarding (user_id, email) VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING",
+        (user_id, email),
+    )
+    cols = [c for c in fields if c in ONBOARDING_WRITABLE]
+    if not cols:
+        return
+    sets = ", ".join(f"{c} = %s" for c in cols)
+    cur.execute(
+        f"UPDATE driver_onboarding SET {sets}, updated_at = NOW() WHERE user_id = %s",
+        [fields[c] for c in cols] + [user_id],
+    )
+
+
+def onboarding_locked(row):
+    return bool(row) and row.get("status") in ONBOARDING_LOCKED_STATUSES
+
+
+def reopen_fields(row):
+    if row and row.get("status") == "rejected":
+        return {"status": "in_progress", "current_step": 0}
+    return {}
+
+
+def base_step(row):
+    if not row or row.get("status") == "rejected":
+        return 0
+    return int(row.get("current_step") or 0)
+
+
+def serialize_onboarding(row, docs):
+    def text(key):
+        return row.get(key) or ""
+
+    def flag(key):
+        return bool(row.get(key))
+
+    status = row.get("status") or "in_progress"
+    step = max(0, min(int(row.get("current_step") or 0), 3))
+    if status in ONBOARDING_LOCKED_STATUSES or status == "rejected":
+        step = 3
+    dob = row.get("dob")
+    return {
+        "ok": True,
+        "status": status,
+        "current_step": step,
+        "completed": {
+            "account": flag("account_completed"),
+            "documents": flag("documents_completed"),
+            "background": flag("background_completed"),
+        },
+        "account": {
+            "fullName": text("full_name"),
+            "email": text("email"),
+            "phone": text("phone"),
+            "city": text("city"),
+            "referral": text("referral"),
+            "vehicleType": text("vehicle_type"),
+            "vehicleModel": text("vehicle_model"),
+            "plate": text("plate"),
+            "terms": flag("terms_accepted"),
+        },
+        "documents": docs,
+        "background": {
+            "dob": dob.isoformat() if dob else "",
+            "licenseNumber": text("license_number"),
+            "issuingState": text("issuing_state"),
+            "consentCheck": flag("consent_check"),
+            "consentRights": flag("consent_rights"),
+            "consentElectronic": flag("consent_electronic"),
+            "signature": text("signature"),
+            "aadhaarSaved": bool(row.get("aadhaar_enc")),
+            "aadhaarLast4": text("aadhaar_last4"),
+        },
+        "activation": {
+            "trainingWatched": flag("training_watched"),
+            "appDownloaded": flag("app_downloaded"),
+        },
+        "reviewNote": text("review_note"),
+        "submittedAt": row["submitted_at"].isoformat() if row.get("submitted_at") else None,
+        "updatedAt": row["updated_at"].isoformat() if row.get("updated_at") else None,
+    }
+
+
+def draft_text(d, key, limit):
+    return " ".join(str(d.get(key) or "").split())[:limit]
+
+
+def sanitize_account_draft(d):
+    out = {}
+    if "fullName" in d:
+        out["full_name"] = draft_text(d, "fullName", 60)
+    if "email" in d:
+        out["email"] = str(d.get("email") or "").strip().lower()[:254]
+    if "phone" in d:
+        out["phone"] = re.sub(r"\D", "", str(d.get("phone") or ""))[:10]
+    if "city" in d:
+        city = str(d.get("city") or "")
+        out["city"] = city if city in ONBOARDING_CITIES else ""
+    if "referral" in d:
+        out["referral"] = re.sub(r"[^A-Z0-9]", "", str(d.get("referral") or "").upper())[:12]
+    if "vehicleType" in d:
+        out["vehicle_type"] = str(d.get("vehicleType") or "").strip()[:40]
+    if "vehicleModel" in d:
+        out["vehicle_model"] = draft_text(d, "vehicleModel", 40)
+    if "plate" in d:
+        out["plate"] = re.sub(r"[^A-Z0-9 -]", "", str(d.get("plate") or "").upper())[:13]
+    if "terms" in d:
+        out["terms_accepted"] = d.get("terms") is True
+    return out
+
+
+def sanitize_background_draft(d):
+    out = {}
+    digits = re.sub(r"\D", "", str(d.get("aadhaar") or ""))
+    if len(digits) == 12 and not aadhaar_error(digits):
+        out["aadhaar_enc"] = encrypt_aadhaar(digits)
+        out["aadhaar_last4"] = digits[-4:]
+    if "dob" in d:
+        try:
+            out["dob"] = date.fromisoformat(str(d.get("dob") or ""))
+        except ValueError:
+            out["dob"] = None
+    if "licenseNumber" in d:
+        out["license_number"] = re.sub(r"[^A-Z0-9 -]", "", str(d.get("licenseNumber") or "").upper())[:20]
+    if "issuingState" in d:
+        state = str(d.get("issuingState") or "")
+        out["issuing_state"] = state if state in ONBOARDING_STATES else ""
+    if "consentCheck" in d:
+        out["consent_check"] = d.get("consentCheck") is True
+    if "consentRights" in d:
+        out["consent_rights"] = d.get("consentRights") is True
+    if "consentElectronic" in d:
+        out["consent_electronic"] = d.get("consentElectronic") is True
+    if "signature" in d:
+        out["signature"] = draft_text(d, "signature", 60)
+    return out
+
+
+def validate_account_payload(d, type_ids):
+    e = {}
+    clean = {}
+
+    name = " ".join(str(d.get("fullName") or "").split())
+    if not name:
+        e["fullName"] = "Full name is required"
+    elif len(name) < 3:
+        e["fullName"] = "Enter at least 3 characters"
+    elif len(name) > 60:
+        e["fullName"] = "Name can have at most 60 characters"
+    elif not ONBOARDING_NAME_RE.match(name):
+        e["fullName"] = "Use only letters, spaces, dots, hyphens and apostrophes"
+    elif len(name.split(" ")) < 2:
+        e["fullName"] = "Enter your first and last name"
+    clean["full_name"] = name
+
+    email = str(d.get("email") or "").strip().lower()
+    if not email:
+        e["email"] = "Email address is required"
+    elif len(email) > 254 or not EMAIL_RE.match(email):
+        e["email"] = "Enter a valid email address"
+    clean["email"] = email
+
+    phone = re.sub(r"\D", "", str(d.get("phone") or ""))
+    if not phone:
+        e["phone"] = "Mobile number is required"
+    elif not ONBOARDING_PHONE_RE.match(phone):
+        e["phone"] = "Enter a valid 10-digit mobile number starting with 6, 7, 8 or 9"
+    clean["phone"] = phone
+
+    city = str(d.get("city") or "")
+    if not city or city not in ONBOARDING_CITIES:
+        e["city"] = "Select the city you will drive in"
+    clean["city"] = city
+
+    referral = re.sub(r"[^A-Z0-9]", "", str(d.get("referral") or "").upper())
+    if referral and not ONBOARDING_REFERRAL_RE.match(referral):
+        e["referral"] = "Referral code must be 4 to 12 letters or numbers"
+    clean["referral"] = referral
+
+    vehicle_type = str(d.get("vehicleType") or "").strip()
+    if not vehicle_type or vehicle_type not in type_ids:
+        e["vehicleType"] = "Choose how you want to earn"
+    clean["vehicle_type"] = vehicle_type
+
+    model = " ".join(str(d.get("vehicleModel") or "").split())
+    if not model:
+        e["vehicleModel"] = "Vehicle make and model is required"
+    elif len(model) < 3:
+        e["vehicleModel"] = "Enter at least 3 characters"
+    elif len(model) > 40:
+        e["vehicleModel"] = "Use at most 40 characters"
+    elif not ONBOARDING_MODEL_RE.match(model):
+        e["vehicleModel"] = "Remove special characters"
+    clean["vehicle_model"] = model
+
+    plate = re.sub(r"[\s-]", "", str(d.get("plate") or "").upper())
+    if not plate:
+        e["plate"] = "Vehicle number is required"
+    elif not ONBOARDING_PLATE_RE.match(plate) and not ONBOARDING_BH_RE.match(plate):
+        e["plate"] = "Enter a valid number, for example KA01AB1234"
+    clean["plate"] = plate
+
+    if d.get("terms") is not True:
+        e["terms"] = "You must accept the terms to continue"
+    clean["terms_accepted"] = d.get("terms") is True
+    return e, clean
+
+
+def validate_background_payload(d, row):
+    e = {}
+    clean = {}
+
+    digits = re.sub(r"\D", "", str(d.get("aadhaar") or ""))
+    if digits:
+        problem = aadhaar_error(digits)
+        if problem:
+            e["aadhaar"] = problem
+        else:
+            clean["aadhaar_enc"] = encrypt_aadhaar(digits)
+            clean["aadhaar_last4"] = digits[-4:]
+    elif not row.get("aadhaar_enc"):
+        e["aadhaar"] = "Aadhaar number is required"
+
+    raw_dob = str(d.get("dob") or "")
+    if not raw_dob:
+        e["dob"] = "Date of birth is required"
+    else:
+        try:
+            dob = date.fromisoformat(raw_dob)
+        except ValueError:
+            dob = None
+            e["dob"] = "Enter a valid date"
+        if dob is not None:
+            if dob > onboarding_years_ago(18):
+                e["dob"] = "You must be at least 18 years old"
+            elif dob < onboarding_years_ago(70):
+                e["dob"] = "Drivers must be 70 years old or younger"
+            else:
+                clean["dob"] = dob
+
+    licence = re.sub(r"[\s-]", "", str(d.get("licenseNumber") or "").upper())
+    if not licence:
+        e["licenseNumber"] = "Driving licence number is required"
+    elif not ONBOARDING_DL_RE.match(licence):
+        e["licenseNumber"] = "Enter a valid licence number, for example KA0120110012345"
+    else:
+        clean["license_number"] = licence
+
+    state = str(d.get("issuingState") or "")
+    if not state or state not in ONBOARDING_STATES:
+        e["issuingState"] = "Select the issuing state"
+    else:
+        clean["issuing_state"] = state
+
+    if d.get("consentCheck") is not True:
+        e["consentCheck"] = "Authorisation is required to continue"
+    if d.get("consentRights") is not True:
+        e["consentRights"] = "Please confirm you have read the disclosure"
+    if d.get("consentElectronic") is not True:
+        e["consentElectronic"] = "Electronic consent is required"
+    clean["consent_check"] = d.get("consentCheck") is True
+    clean["consent_rights"] = d.get("consentRights") is True
+    clean["consent_electronic"] = d.get("consentElectronic") is True
+
+    signature = " ".join(str(d.get("signature") or "").split())
+    if not signature:
+        e["signature"] = "Type your full legal name to sign"
+    elif normalize_person_name(signature) != normalize_person_name(row.get("full_name")):
+        e["signature"] = "Signature must match the name entered in Step 1"
+    else:
+        clean["signature"] = signature
+    return e, clean
+
+
+def sniff_document_type(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"%PDF-"):
+        return "application/pdf"
+    return ""
+
+
+def clean_upload_name(name, content_type):
+    base = os.path.basename(str(name or "")).strip()
+    base = re.sub(r"[^A-Za-z0-9._ \-()]", "", base)[:120].strip()
+    if base:
+        return base
+    return {"image/jpeg": "document.jpg", "image/png": "document.png", "application/pdf": "document.pdf"}[content_type]
+
+
+def field_errors_response(message, fields):
+    log.warning("onboarding validation: %s %s", message, list(fields))
+    return jsonify({"ok": False, "error": message, "fields": fields}), 422
+
+
+@app.get("/api/driver/onboarding/status")
+@driver_required
+@onboarding_endpoint
+def onboarding_status(conn):
+    uid, _ = onboarding_user()
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        docs = fetch_documents(cur, uid)
+    if row is None:
+        row = {"status": "in_progress", "current_step": 0, "email": str(g.session_user.get("email") or "")}
+    resp = jsonify(serialize_onboarding(row, docs))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.patch("/api/driver/onboarding/draft")
+@driver_required
+@onboarding_endpoint
+def onboarding_save_draft(conn):
+    uid, email = onboarding_user()
+    if onboarding_rate_limited("draft", uid, ONBOARDING_DRAFT_LIMIT):
+        return error("Too many save requests. Please slow down.", 429)
+    body = request.get_json(silent=True) or {}
+    step = body.get("step")
+    payload = body.get("data")
+    if not isinstance(payload, dict):
+        return error("Nothing to save.")
+    if step == 0:
+        fields = sanitize_account_draft(payload)
+    elif step == 2:
+        fields = sanitize_background_draft(payload)
+    else:
+        return error("Nothing to save for this step.")
+    if not fields:
+        return jsonify({"ok": True, "saved_at": datetime.now(timezone.utc).isoformat()})
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        if onboarding_locked(row):
+            return error("Your application is already under review.", 409)
+        save_onboarding(cur, uid, email, {**reopen_fields(row), **fields})
+    conn.commit()
+    return jsonify({"ok": True, "saved_at": datetime.now(timezone.utc).isoformat()})
+
+
+@app.put("/api/driver/onboarding/account")
+@driver_required
+@onboarding_endpoint
+def onboarding_save_account(conn):
+    uid, email = onboarding_user()
+    data = request.get_json(silent=True) or {}
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+    if onboarding_locked(row):
+        return error("Your application is already under review.", 409)
+    try:
+        type_ids = {r["slug"] for r in load_ride_types()}
+    except Exception:
+        log.exception("onboarding: could not load ride types")
+        return error("Could not verify vehicle types right now. Please try again.", 502)
+    errors, clean = validate_account_payload(data, type_ids)
+    if errors:
+        return field_errors_response("Please fix the highlighted fields.", errors)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM driver_onboarding WHERE plate = %s AND user_id <> %s AND status <> 'rejected' LIMIT 1",
+            (clean["plate"], uid),
+        )
+        if cur.fetchone():
+            return field_errors_response(
+                "Please fix the highlighted fields.",
+                {"plate": "This vehicle number is already registered with another driver"},
+            )
+        save_onboarding(
+            cur, uid, email,
+            {**reopen_fields(row), **clean, "account_completed": True, "current_step": max(base_step(row), 1)},
+        )
+    conn.commit()
+    return jsonify({"ok": True, "current_step": max(base_step(row), 1)})
+
+
+@app.post("/api/driver/onboarding/documents/<doc_type>")
+@driver_required
+@onboarding_endpoint
+def onboarding_upload_document(conn, doc_type):
+    if doc_type not in ONBOARDING_DOC_TYPES:
+        return error("Unknown document type.", 404)
+    uid, email = onboarding_user()
+    if onboarding_rate_limited("upload", uid, ONBOARDING_UPLOAD_LIMIT):
+        return error("Too many uploads. Please wait a moment.", 429)
+    if request.content_length and request.content_length > ONBOARDING_MAX_FILE_BYTES + 512 * 1024:
+        return error("File must be 5 MB or smaller.", 413)
+    upload = request.files.get("file")
+    if upload is None:
+        return error("Choose a file to upload.")
+    data = upload.read(ONBOARDING_MAX_FILE_BYTES + 1)
+    if not data:
+        return error("This file is empty.")
+    if len(data) > ONBOARDING_MAX_FILE_BYTES:
+        return error("File must be 5 MB or smaller.", 413)
+    content_type = sniff_document_type(data)
+    if not content_type:
+        return error("Only JPG, PNG or PDF files are allowed.", 415)
+    file_name = clean_upload_name(upload.filename, content_type)
+
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        if not row or not row.get("account_completed"):
+            return error("Complete your account and vehicle details first.", 409)
+        if onboarding_locked(row):
+            return error("Your application is already under review.", 409)
+        cur.execute(
+            """
+            INSERT INTO driver_documents (user_id, doc_type, file_name, content_type, size_bytes, content)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (user_id, doc_type) DO UPDATE SET
+                file_name = EXCLUDED.file_name,
+                content_type = EXCLUDED.content_type,
+                size_bytes = EXCLUDED.size_bytes,
+                content = EXCLUDED.content,
+                status = 'uploaded',
+                review_note = NULL,
+                uploaded_at = NOW()
+            RETURNING uploaded_at
+            """,
+            (uid, doc_type, file_name, content_type, len(data), psycopg2.Binary(data)),
+        )
+        uploaded_at = cur.fetchone()[0]
+        reopen = reopen_fields(row)
+        if reopen:
+            save_onboarding(cur, uid, email, reopen)
+    conn.commit()
+    return jsonify(
+        {
+            "ok": True,
+            "document": serialize_document(file_name, content_type, len(data), "uploaded", None, uploaded_at),
+        }
+    )
+
+
+@app.delete("/api/driver/onboarding/documents/<doc_type>")
+@driver_required
+@onboarding_endpoint
+def onboarding_delete_document(conn, doc_type):
+    if doc_type not in ONBOARDING_DOC_TYPES:
+        return error("Unknown document type.", 404)
+    uid, email = onboarding_user()
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        if onboarding_locked(row):
+            return error("Your application is already under review.", 409)
+        cur.execute("DELETE FROM driver_documents WHERE user_id = %s AND doc_type = %s", (uid, doc_type))
+        if row and row.get("documents_completed"):
+            save_onboarding(
+                cur, uid, email,
+                {"documents_completed": False, "current_step": min(int(row.get("current_step") or 0), 1)},
+            )
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/driver/onboarding/complete-documents")
+@driver_required
+@onboarding_endpoint
+def onboarding_complete_documents(conn):
+    uid, email = onboarding_user()
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        if not row or not row.get("account_completed"):
+            return error("Complete your account and vehicle details first.", 409)
+        if onboarding_locked(row):
+            return error("Your application is already under review.", 409)
+        cur.execute("SELECT doc_type, status FROM driver_documents WHERE user_id = %s", (uid,))
+        have = {doc_type: status for doc_type, status in cur.fetchall()}
+        missing = {t: "This document is required" for t in ONBOARDING_DOC_TYPES if t not in have}
+        if missing:
+            return field_errors_response("Upload all required documents to continue.", missing)
+        rejected = {t: "Replace this rejected document" for t, s in have.items() if s == "rejected"}
+        if rejected:
+            return field_errors_response("Replace the rejected documents to continue.", rejected)
+        save_onboarding(
+            cur, uid, email,
+            {**reopen_fields(row), "documents_completed": True, "current_step": max(base_step(row), 2)},
+        )
+    conn.commit()
+    return jsonify({"ok": True, "current_step": max(base_step(row), 2)})
+
+
+@app.put("/api/driver/onboarding/background")
+@driver_required
+@onboarding_endpoint
+def onboarding_submit_background(conn):
+    uid, email = onboarding_user()
+    data = request.get_json(silent=True) or {}
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        if not row or not row.get("account_completed") or not row.get("documents_completed"):
+            return error("Complete the previous steps first.", 409)
+        if onboarding_locked(row):
+            return error("Your application is already under review.", 409)
+        errors, clean = validate_background_payload(data, row)
+        if errors:
+            return field_errors_response("Please fix the highlighted fields.", errors)
+        cur.execute(
+            """
+            SELECT 1 FROM driver_onboarding
+            WHERE license_number = %s AND user_id <> %s AND status <> 'rejected' LIMIT 1
+            """,
+            (clean["license_number"], uid),
+        )
+        if cur.fetchone():
+            return field_errors_response(
+                "Please fix the highlighted fields.",
+                {"licenseNumber": "This licence number is already linked to another driver"},
+            )
+        now = datetime.now(timezone.utc)
+        save_onboarding(
+            cur, uid, email,
+            {
+                **clean,
+                "background_completed": True,
+                "status": "under_review",
+                "current_step": 3,
+                "submitted_at": now,
+                "consented_at": now,
+                "consent_ip": client_ip() or request.remote_addr or "",
+                "review_note": None,
+                "reviewed_at": None,
+            },
+        )
+    conn.commit()
+    return jsonify({"ok": True, "status": "under_review", "current_step": 3})
+
+
+@app.patch("/api/driver/onboarding/activation")
+@driver_required
+@onboarding_endpoint
+def onboarding_save_activation(conn):
+    uid, email = onboarding_user()
+    data = request.get_json(silent=True) or {}
+    fields = {}
+    if "trainingWatched" in data:
+        fields["training_watched"] = data.get("trainingWatched") is True
+    if "appDownloaded" in data:
+        fields["app_downloaded"] = data.get("appDownloaded") is True
+    if not fields:
+        return error("Nothing to save.")
+    with conn.cursor() as cur:
+        row = fetch_onboarding(cur, uid)
+        if not row or not row.get("background_completed"):
+            return error("Submit your background check first.", 409)
+        save_onboarding(cur, uid, email, fields)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+def onboarding_admin_allowed():
+    token = os.getenv("DRIVER_ADMIN_TOKEN") or os.getenv("RIDE_ADMIN_TOKEN") or ""
+    supplied = request.headers.get("X-Admin-Token", "")
+    return bool(token) and hmac.compare_digest(supplied.encode(), token.encode())
+
+
+@app.post("/api/driver/onboarding/admin/review")
+@onboarding_endpoint
+def onboarding_admin_review(conn):
+    if not onboarding_admin_allowed():
+        return error("Not allowed.", 403)
+    data = request.get_json(silent=True) or {}
+    try:
+        target = int(data.get("user_id"))
+    except (TypeError, ValueError):
+        return error("A valid user_id is required.")
+    decision = str(data.get("decision") or "").strip().lower()
+    if decision not in ("approved", "rejected"):
+        return error("decision must be 'approved' or 'rejected'.")
+    note = str(data.get("note") or "").strip()[:500] or None
+    if decision == "rejected" and not note:
+        return error("A note is required when rejecting an application.")
+    with conn.cursor() as cur:
+        if decision == "approved":
+            cur.execute(
+                """
+                UPDATE driver_onboarding
+                SET status = 'approved', review_note = %s, reviewed_at = NOW(), updated_at = NOW()
+                WHERE user_id = %s AND status = 'under_review' RETURNING user_id
+                """,
+                (note, target),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE driver_onboarding
+                SET status = 'rejected', review_note = %s, reviewed_at = NOW(), updated_at = NOW(),
+                    documents_completed = FALSE, background_completed = FALSE
+                WHERE user_id = %s AND status = 'under_review' RETURNING user_id
+                """,
+                (note, target),
+            )
+        if not cur.fetchone():
+            return error("No application under review for that user.", 404)
+        cur.execute(
+            "UPDATE driver_documents SET status = %s, review_note = %s WHERE user_id = %s",
+            ("verified" if decision == "approved" else "rejected", note, target),
+        )
+    conn.commit()
+    return jsonify({"ok": True, "status": decision})
+
+
+@app.get("/api/driver/onboarding/admin/<int:target>/documents/<doc_type>")
+@onboarding_endpoint
+def onboarding_admin_document(conn, target, doc_type):
+    if not onboarding_admin_allowed():
+        return error("Not allowed.", 403)
+    if doc_type not in ONBOARDING_DOC_TYPES:
+        return error("Unknown document type.", 404)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT content, content_type, file_name FROM driver_documents WHERE user_id = %s AND doc_type = %s",
+            (target, doc_type),
+        )
+        row = cur.fetchone()
+    if not row:
+        return error("Document not found.", 404)
+    content, content_type, file_name = row
+    return Response(
+        bytes(content),
+        mimetype=content_type,
+        headers={"Content-Disposition": f'inline; filename="{file_name}"', "Cache-Control": "no-store"},
     )
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
