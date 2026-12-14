@@ -38,3 +38,39 @@
 #logoutdriverobd:hover{
     cursor: pointer;
 }
+.egvkgfhjcdbf{
+    position: absolute;
+    height: 100%;
+    width: 100%;
+}
+.fdggfdfg {
+    background-color: #f3f4f4;
+    position: relative;
+    display: flex;
+    width: 100%;
+    height: calc(100% - 70px);
+    justify-content: center;
+    align-items: start;
+    flex-direction: row;
+    gap: 20px;
+    flex-wrap: wrap;
+}
+.accountandvehiclebox {
+    position: relative;
+    margin-top: 60px;
+    height: 80%;
+    width: 40%;
+    background-color: white;
+    border-radius: 5px;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+}
+
+.stepdesc {
+    position: relative;
+    margin-top: 60px;
+    height: 50%;
+    width: 30%;
+    background-color: white;
+    border-radius: 5px;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
+}
