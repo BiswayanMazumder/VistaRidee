@@ -279,7 +279,7 @@ const BookingPage = () => {
   const [rideTypes, setRideTypes] = useState([])
   useEffect(() => {
     let cancelled = false
-    if (profile !== 'rider') return undefined
+    // if (profile !== 'rider') return undefined
     apiGet('/api/rides/types')
       .then((d) => {
         if (!cancelled && d.types && d.types.length) setRideTypes(d.types)
