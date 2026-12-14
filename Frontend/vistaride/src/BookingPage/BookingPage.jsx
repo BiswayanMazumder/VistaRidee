@@ -257,6 +257,21 @@ const BookingPage = () => {
   const [requested, setRequested] = useState(false)
   const [mapReady, setMapReady] = useState(false)
   const [userLoc, setUserLoc] = useState(null)
+    const [profile, setProfile] = useState(null) // null = still loading
+  useEffect(() => {
+    if (!getSession()) {
+      setProfile('none')
+      return undefined
+    }
+    const controller = new AbortController()
+    apiRequest('/api/auth/profile', { signal: controller.signal })
+      .then((data) => setProfile(data.user_type))
+      .catch((e) => {
+        if (e && e.name === 'AbortError') return
+        setProfile('none')
+      })
+    return () => controller.abort()
+  }, [])
   const navigate = useNavigate();
   useEffect(() => {
     document.title = 'Request a ride with Vistaride'
@@ -264,6 +279,7 @@ const BookingPage = () => {
   const [rideTypes, setRideTypes] = useState([])
   useEffect(() => {
     let cancelled = false
+    if (profile !== 'rider') return undefined
     apiGet('/api/rides/types')
       .then((d) => {
         if (!cancelled && d.types && d.types.length) setRideTypes(d.types)
@@ -272,7 +288,7 @@ const BookingPage = () => {
     return () => {
       cancelled = true
     }
-  }, [])
+  },[profile])
   useEffect(() => {
     let cancelled = false
     loadMaps()
@@ -510,21 +526,12 @@ const BookingPage = () => {
 
   const selected = rides.find((r) => r.id === selectedId)
   const hasRides = rides.length > 0
-  const [profile, setProfile] = useState('');
-  useEffect(() => {
-    if (!getSession()) return undefined
-    const controller = new AbortController()
-    apiRequest('/api/auth/profile', { signal: controller.signal })
-      .then((data) => {
-        console.log('profile response:', data.user_type)
-        setProfile(data.user_type);
-      })
-      .catch(() => { })
-    return () => controller.abort()
-  }, [])
+
+
+  if (profile === null) return <div style={{ padding: 24 }}>Loading...</div>
 
   return (
-      profile== 'rider' ? (<>
+      profile === 'rider' ? (<>
       <div>
         <BookingPageHeader />
         <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
