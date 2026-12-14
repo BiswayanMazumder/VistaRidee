@@ -288,13 +288,15 @@ const BookingPage = () => {
     return () => {
       cancelled = true
     }
-  },[profile])
-  useEffect(() => {
+  },[])
+    useEffect(() => {
+    if (profile !== 'rider') return undefined
     let cancelled = false
     loadMaps()
       .then(async () => {
         if (cancelled || !mapDivRef.current || mapRef.current) return
         const { Map } = await window.google.maps.importLibrary('maps')
+        if (cancelled || !mapDivRef.current) return
         mapRef.current = new Map(mapDivRef.current, {
           center: { lat: 20.2961, lng: 85.8245 },
           zoom: 14,
@@ -311,7 +313,7 @@ const BookingPage = () => {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [profile])
 
   useEffect(() => {
     if (!mapReady || !navigator.geolocation) return
