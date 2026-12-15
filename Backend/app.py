@@ -4113,7 +4113,447 @@ def init_db():
         if conn:
             conn.close()
 
+from decimal import Decimal, ROUND_HALF_UP
 
+DRIVER_OVERVIEW_TTL = int(os.getenv("DRIVER_OVERVIEW_TTL") or "30")
+DRIVER_WEEKLY_ONLINE_GOAL_HOURS = max(1.0, float(os.getenv("DRIVER_WEEKLY_ONLINE_GOAL_HOURS") or "40"))
+INSTANT_PAY_MIN = Decimal(os.getenv("INSTANT_PAY_MIN") or "100")
+INSTANT_PAY_FEE_PCT = Decimal(os.getenv("INSTANT_PAY_FEE_PCT") or "0")
+DOC_EXPIRY_WARN_DAYS = int(os.getenv("DOC_EXPIRY_WARN_DAYS") or "30")
+DRIVER_DOC_LABELS = (
+    ("license", "Driving Licence"),
+    ("insurance", "Vehicle Insurance"),
+    ("rc", "Vehicle Registration"),
+    ("puc", "PUC Certificate"),
+)
+BG_STATUS_STATE = {
+    "clear": "approved",
+    "submitted": "pending",
+    "in_review": "pending",
+    "consider": "pending",
+    "failed": "rejected",
+}
+
+
+def money(value):
+    return round(float(value or 0), 2)
+
+
+def pct(value):
+    return None if value is None else round(float(value), 1)
+
+
+def overview_cache_key(uid):
+    return f"driver:overview:v1:{uid}"
+
+
+def invalidate_driver_overview(uid):
+    try:
+        get_redis().delete(overview_cache_key(uid))
+    except Exception:
+        log.exception("driver_overview: cache invalidate skipped")
+
+
+def ist_week_start(offset=0):
+    now = datetime.now(IST)
+    monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return monday - timedelta(weeks=offset)
+
+
+def doc_state(status, expires_on, today):
+    left = None
+    if status == "rejected":
+        return "rejected", left
+    if expires_on is not None:
+        left = (expires_on - today).days
+        if left < 0:
+            return "expired", left
+        if left <= DOC_EXPIRY_WARN_DAYS:
+            return "expiring", left
+    if status == "verified":
+        return "approved", left
+    return "pending", left
+
+
+def build_driver_overview(conn, uid):
+    now = datetime.now(IST)
+    today = now.date()
+    week_start = ist_week_start(0)
+    week_end = week_start + timedelta(days=7)
+    prev_start = ist_week_start(1)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT u.username, COALESCE(p.full_name, ''), COALESCE(p.city, ''),
+                   COALESCE(ds.status, 'offline'), ob.status,
+                   st.rating, COALESCE(st.rated_trips, 0), st.acceptance_pct, st.cancellation_pct,
+                   COALESCE(st.balance, 0)
+            FROM app_users u
+            LEFT JOIN driver_profile p ON p.user_id = u.id
+            LEFT JOIN driver_state ds ON ds.driver_id = u.id
+            LEFT JOIN driver_stats st ON st.driver_id = u.id
+            LEFT JOIN driver_onboarding ob ON ob.user_id = u.id
+            WHERE u.id = %s
+            """,
+            (uid,),
+        )
+        prof = cur.fetchone()
+        if not prof:
+            return None
+        (username, full_name, city, status, ob_status,
+         rating, rated_trips, acceptance_pct, cancellation_pct, balance) = prof
+
+        cur.execute(
+            """
+            SELECT day, trips, earnings, tips
+            FROM driver_daily_earnings
+            WHERE driver_id = %s AND day >= %s AND day < %s
+            """,
+            (uid, prev_start.date(), week_end.date()),
+        )
+        daily = {r[0]: r for r in cur.fetchall()}
+
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(GREATEST(EXTRACT(EPOCH FROM (
+                       LEAST(COALESCE(ended_at, NOW()), %s) - GREATEST(started_at, %s))), 0)), 0)
+            FROM driver_online_sessions
+            WHERE driver_id = %s AND started_at < %s AND COALESCE(ended_at, NOW()) > %s
+            """,
+            (week_end, week_start, uid, week_end, week_start),
+        )
+        online_seconds = int(float(cur.fetchone()[0] or 0))
+
+        cur.execute(
+            """
+            SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE stars = 5) / NULLIF(COUNT(*), 0), 0)
+            FROM trip_ratings WHERE ratee_id = %s
+            """,
+            (uid,),
+        )
+        five_star = cur.fetchone()[0]
+
+        cur.execute(
+            """
+            SELECT dv.id, dv.make_model, dv.license_plate
+            FROM driver_vehicles dv
+            JOIN driver_applications da ON da.id = dv.application_id
+            WHERE da.user_id = %s
+            ORDER BY dv.id DESC LIMIT 1
+            """,
+            (uid,),
+        )
+        veh = cur.fetchone()
+
+        cur.execute("SELECT doc_type, status, expires_on FROM driver_documents WHERE user_id = %s", (uid,))
+        doc_rows = {t: (s, e) for t, s, e in cur.fetchall()}
+
+        cur.execute(
+            """
+            SELECT bc.status FROM driver_background_checks bc
+            JOIN driver_applications da ON da.id = bc.application_id
+            WHERE da.user_id = %s LIMIT 1
+            """,
+            (uid,),
+        )
+        bg = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT method_type, provider_name, last4 FROM payout_methods
+            WHERE driver_id = %s AND is_default AND is_active LIMIT 1
+            """,
+            (uid,),
+        )
+        method = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT amount, fee, status, COALESCE(paid_at, created_at)
+            FROM payouts WHERE driver_id = %s ORDER BY created_at DESC LIMIT 1
+            """,
+            (uid,),
+        )
+        last_payout = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT id, title, target_trips, bonus, starts_at, ends_at
+            FROM incentives
+            WHERE starts_at <= NOW() AND ends_at > NOW()
+              AND (city IS NULL OR LOWER(city) = LOWER(%s))
+            ORDER BY ends_at LIMIT 1
+            """,
+            (city,),
+        )
+        quest_row = cur.fetchone()
+        quest = None
+        if quest_row:
+            cur.execute(
+                """
+                SELECT COUNT(*) FROM trips
+                WHERE driver_id = %s AND status = 'completed'
+                  AND completed_at >= %s AND completed_at < %s
+                """,
+                (uid, quest_row[4], quest_row[5]),
+            )
+            done = int(cur.fetchone()[0])
+            cur.execute(
+                "SELECT 1 FROM incentive_awards WHERE incentive_id = %s AND driver_id = %s",
+                (quest_row[0], uid),
+            )
+            awarded = cur.fetchone() is not None
+            target = int(quest_row[2])
+            quest = {
+                "id": quest_row[0],
+                "title": quest_row[1],
+                "target": target,
+                "done": done,
+                "bonus": money(quest_row[3]),
+                "progress_pct": min(100, round(100.0 * done / target)) if target else 0,
+                "ends_at": quest_row[5].isoformat(),
+                "awarded": awarded,
+            }
+
+        cur.execute(
+            """
+            SELECT t.id, t.trip_code, COALESCE(t.completed_at, t.cancelled_at, t.requested_at),
+                   t.pickup_address, t.drop_address, t.distance_km, dv.make_model,
+                   (t.base_fare + t.distance_time_fare + t.surge_amount + t.toll),
+                   t.tip, t.driver_payout, t.status
+            FROM trips t
+            LEFT JOIN driver_vehicles dv ON dv.id = t.vehicle_id
+            WHERE t.driver_id = %s AND t.status IN ('completed', 'cancelled')
+            ORDER BY COALESCE(t.completed_at, t.cancelled_at, t.requested_at) DESC
+            LIMIT 5
+            """,
+            (uid,),
+        )
+        recent = [
+            {
+                "id": r[0],
+                "code": r[1],
+                "at": r[2].isoformat() if r[2] else None,
+                "pickup": r[3],
+                "drop": r[4],
+                "distance_km": money(r[5]),
+                "vehicle": r[6] or "",
+                "fare": money(r[7]),
+                "tip": money(r[8]),
+                "total": money(r[9]) if r[10] == "completed" else 0.0,
+                "status": r[10],
+            }
+            for r in cur.fetchall()
+        ]
+
+    def trend(start):
+        out = []
+        for i in range(7):
+            d = (start + timedelta(days=i)).date()
+            rec = daily.get(d)
+            out.append(
+                {
+                    "date": d.isoformat(),
+                    "label": d.strftime("%a"),
+                    "amount": money(rec[2]) if rec else 0.0,
+                    "trips": int(rec[1]) if rec else 0,
+                    "future": d > today,
+                }
+            )
+        return out
+
+    this_week = trend(week_start)
+    last_week = trend(prev_start)
+    week_total = round(sum(d["amount"] for d in this_week), 2)
+    prev_total = round(sum(d["amount"] for d in last_week), 2)
+    week_trips = sum(d["trips"] for d in this_week)
+    week_tips = money(sum(float(daily[k][3] or 0) for k in daily if week_start.date() <= k < week_end.date()))
+    change_pct = round((week_total - prev_total) / prev_total * 100, 1) if prev_total > 0 else None
+
+    online_hours = online_seconds / 3600.0
+    items = []
+    alerts = []
+    for key, label in DRIVER_DOC_LABELS:
+        if key in doc_rows:
+            doc_status, exp = doc_rows[key]
+            state, left = doc_state(doc_status, exp, today)
+        else:
+            exp, state, left = None, "missing", None
+        item = {
+            "key": key,
+            "label": label,
+            "state": state,
+            "expires_on": exp.isoformat() if exp else None,
+            "days_left": left,
+        }
+        items.append(item)
+        if state in ("expiring", "expired"):
+            alerts.append(item)
+    items.append(
+        {
+            "key": "background",
+            "label": "Background Check",
+            "state": BG_STATUS_STATE.get(bg[0], "pending") if bg else "missing",
+            "expires_on": None,
+            "days_left": None,
+        }
+    )
+    alerts.sort(key=lambda a: a["days_left"])
+    upcoming = sum(1 for i in items if i["state"] in ("expiring", "expired", "rejected"))
+
+    available = max(Decimal(balance or 0), Decimal(0))
+    method_payload = None
+    if method:
+        label = method[1] + (f" ••{method[2]}" if method[2] else "")
+        method_payload = {"type": method[0], "label": label}
+
+    return {
+        "ok": True,
+        "generated_at": now.isoformat(),
+        "week": {
+            "start": week_start.date().isoformat(),
+            "end": (week_end - timedelta(days=1)).date().isoformat(),
+            "next_payout": week_end.date().isoformat(),
+        },
+        "driver": {
+            "name": (full_name or username or "").strip(),
+            "city": city,
+            "status": status,
+            "can_go_online": ob_status == "approved",
+        },
+        "earnings": {
+            "total": week_total,
+            "previous_total": prev_total,
+            "change_pct": change_pct,
+            "trips": week_trips,
+            "tips": week_tips,
+        },
+        "time_online": {
+            "seconds": online_seconds,
+            "goal_hours": DRIVER_WEEKLY_ONLINE_GOAL_HOURS,
+            "progress_pct": min(100, round(100.0 * online_hours / DRIVER_WEEKLY_ONLINE_GOAL_HOURS)),
+            "trips_per_hour": round(week_trips / online_hours, 1) if online_hours > 0 else None,
+        },
+        "rating": {
+            "value": float(rating) if rating is not None else None,
+            "rated_trips": int(rated_trips or 0),
+            "acceptance_pct": pct(acceptance_pct),
+            "cancellation_pct": pct(cancellation_pct),
+            "five_star_pct": int(five_star) if five_star is not None else None,
+        },
+        "vehicle": (
+            {"id": veh[0], "name": veh[1], "plate": veh[2], "approved": ob_status == "approved"}
+            if veh
+            else None
+        ),
+        "documents": {"items": items, "upcoming_tasks": upcoming},
+        "alerts": alerts,
+        "instant_pay": {
+            "available": money(available),
+            "method": method_payload,
+            "min_amount": money(INSTANT_PAY_MIN),
+            "can_cash_out": method_payload is not None and available >= INSTANT_PAY_MIN,
+            "last_payout": (
+                {
+                    "amount": money(last_payout[0]),
+                    "status": last_payout[2],
+                    "at": last_payout[3].isoformat() if last_payout[3] else None,
+                }
+                if last_payout
+                else None
+            ),
+        },
+        "quest": quest,
+        "trend": {"this_week": this_week, "last_week": last_week},
+        "recent_trips": recent,
+    }
+
+
+@app.get("/api/driver/overview")
+@driver_only
+def driver_overview(conn, uid):
+    key = overview_cache_key(uid)
+    try:
+        r = get_redis()
+    except ConfigError:
+        r = None
+
+    if r is not None and request.args.get("refresh") != "1":
+        try:
+            raw = r.get(key)
+            if raw:
+                cached = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+                cached["cached"] = True
+                resp = jsonify(cached)
+                resp.headers["Cache-Control"] = "no-store"
+                return resp
+        except Exception:
+            log.exception("driver_overview: cache read failed, falling back to db")
+
+    data = build_driver_overview(conn, uid)
+    if data is None:
+        return error("Driver not found.", 404)
+
+    if r is not None:
+        try:
+            r.set(key, json.dumps(data), ex=DRIVER_OVERVIEW_TTL)
+        except Exception:
+            log.exception("driver_overview: cache write failed")
+
+    data["cached"] = False
+    resp = jsonify(data)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/driver/payouts/instant")
+@driver_only
+def driver_instant_payout(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (7274020000000 + uid,))
+        cur.execute(
+            """
+            SELECT id, provider_name, last4 FROM payout_methods
+            WHERE driver_id = %s AND is_default AND is_active LIMIT 1
+            """,
+            (uid,),
+        )
+        method = cur.fetchone()
+        if not method:
+            conn.rollback()
+            return error("Add a bank account or UPI ID before cashing out.", 409)
+        cur.execute("SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger WHERE driver_id = %s", (uid,))
+        balance = Decimal(cur.fetchone()[0])
+        if balance < INSTANT_PAY_MIN:
+            conn.rollback()
+            return error(f"Minimum cash out is ₹{INSTANT_PAY_MIN:.0f}.", 409)
+        fee = (balance * INSTANT_PAY_FEE_PCT / Decimal(100)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        cur.execute(
+            """
+            INSERT INTO payouts (driver_id, method_id, kind, amount, fee, status)
+            VALUES (%s, %s, 'instant', %s, %s, 'processing') RETURNING id
+            """,
+            (uid, method[0], balance, fee),
+        )
+        payout_id = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO wallet_ledger (driver_id, entry_type, amount, payout_id) VALUES (%s, 'payout', %s, %s)",
+            (uid, -balance, payout_id),
+        )
+    conn.commit()
+    invalidate_driver_overview(uid)
+    return jsonify(
+        {
+            "ok": True,
+            "payout_id": payout_id,
+            "amount": money(balance),
+            "fee": money(fee),
+            "net": money(balance - fee),
+            "method": method[1] + (f" ••{method[2]}" if method[2] else ""),
+            "status": "processing",
+        }
+    )
 init_db()
 
 if __name__ == "__main__":
