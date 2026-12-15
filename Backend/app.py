@@ -3889,6 +3889,215 @@ def onboarding_admin_document(conn, target, doc_type):
         mimetype=content_type,
         headers={"Content-Disposition": f'inline; filename="{file_name}"', "Cache-Control": "no-store"},
     )
+# ---------------------------------------------------------------------------
+# Driver header: profile, rating, online status, notifications, logout
+# ---------------------------------------------------------------------------
+def body_dict():
+    data = request.get_json(silent=True)
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            data = None
+    return data if isinstance(data, dict) else {}
+def driver_only(fn):
+    """Session + driver check, and hands the endpoint a DB connection and the user id."""
+    @wraps(fn)
+    @session_required
+    def wrapper(*args, **kwargs):
+        if g.session_user.get("user_type") != "driver":
+            return error("Only driver accounts can use this.", 403)
+        conn = None
+        try:
+            conn = db_connect()
+            return fn(conn, int(g.session_user["user_id"]), *args, **kwargs)
+        except ConfigError as e:
+            log.exception("driver_only: configuration error")
+            return error(str(e), 500)
+        except psycopg2.OperationalError:
+            log.exception("driver_only: database connection failed")
+            return error("Could not reach the database right now. Please try again.", 503)
+        except Exception:
+            log.exception("driver_only: unexpected failure")
+            if conn:
+                conn.rollback()
+            return error("Something went wrong. Please try again.", 500)
+        finally:
+            if conn:
+                conn.close()
+
+    return wrapper
+
+
+@app.get("/api/driver/header")
+@driver_only
+def driver_header(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT u.username, u.email,
+                   p.full_name, p.avatar_url, p.city,
+                   COALESCE(ds.status, 'offline'),
+                   st.rating, st.rated_trips,
+                   ob.status,
+                   (SELECT COUNT(*) FROM notifications n
+                     WHERE n.user_id = u.id AND n.read_at IS NULL AND n.dismissed_at IS NULL)
+            FROM app_users u
+            LEFT JOIN driver_profile p ON p.user_id = u.id
+            LEFT JOIN driver_state ds ON ds.driver_id = u.id
+            LEFT JOIN driver_stats st ON st.driver_id = u.id
+            LEFT JOIN driver_onboarding ob ON ob.user_id = u.id
+            WHERE u.id = %s
+            """,
+            (uid,),
+        )
+        row = cur.fetchone()
+    if not row:
+        return error("Driver not found.", 404)
+    (username, email, full_name, avatar_url, city, status,
+     rating, rated_trips, onboarding_status, unread) = row
+    resp = jsonify(
+        {
+            "ok": True,
+            "name": (full_name or username or "").strip(),
+            "email": email,
+            "city": city or "",
+            "avatar_url": avatar_url or "",
+            "status": status,  # offline | online | on_trip
+            "can_go_online": onboarding_status == "approved",
+            "rating": float(rating) if rating is not None else None,
+            "rated_trips": int(rated_trips or 0),
+            "unread_notifications": int(unread or 0),
+        }
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/driver/status")
+@driver_only
+def driver_set_status(conn, uid):
+    data = body_dict()
+    if not isinstance(data.get("online"), bool):
+        return error("'online' must be true or false.")
+    want_online = data["online"]
+    coords = valid_coords(data.get("lat"), data.get("lng")) if data.get("lat") is not None else None
+    lat, lng = coords if coords else (None, None)
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT status FROM driver_onboarding WHERE user_id = %s", (uid,))
+        ob = cur.fetchone()
+        if want_online and (not ob or ob[0] != "approved"):
+            return error("Your application has not been approved yet.", 403)
+
+        cur.execute(
+            "INSERT INTO driver_state (driver_id) VALUES (%s) ON CONFLICT (driver_id) DO NOTHING",
+            (uid,),
+        )
+        cur.execute("SELECT status, lat, lng FROM driver_state WHERE driver_id = %s FOR UPDATE", (uid,))
+        current, last_lat, last_lng = cur.fetchone()
+
+        if current == "on_trip":
+            conn.rollback()
+            if want_online:
+                return jsonify({"ok": True, "status": "on_trip"})
+            return error("Finish your current trip before going offline.", 409)
+
+        new_status = "online" if want_online else "offline"
+        cur.execute(
+            """
+            UPDATE driver_state
+            SET status = %s, lat = COALESCE(%s, lat), lng = COALESCE(%s, lng),
+                last_seen = NOW(), updated_at = NOW()
+            WHERE driver_id = %s
+            """,
+            (new_status, lat, lng, uid),
+        )
+        if want_online:
+            cur.execute(
+                """
+                INSERT INTO driver_online_sessions (driver_id) VALUES (%s)
+                ON CONFLICT (driver_id) WHERE ended_at IS NULL DO NOTHING
+                """,
+                (uid,),
+            )
+        else:
+            cur.execute(
+                "UPDATE driver_online_sessions SET ended_at = NOW() WHERE driver_id = %s AND ended_at IS NULL",
+                (uid,),
+            )
+        cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
+        prof = cur.fetchone()
+    conn.commit()
+
+    # Best effort: add/remove the driver from the surge supply index
+    ride_type = prof[0] if prof else None
+    pos = (lat, lng) if lat is not None else (last_lat, last_lng)
+    if ride_type and pos[0] is not None:
+        try:
+            record_driver_heartbeat(get_redis(), str(uid), ride_type, pos[0], pos[1], available=want_online)
+        except Exception:
+            log.exception("driver_set_status: supply heartbeat skipped")
+
+    return jsonify({"ok": True, "status": new_status})
+
+
+@app.get("/api/driver/notifications")
+@driver_only
+def driver_notifications(conn, uid):
+    try:
+        limit = max(1, min(int(request.args.get("limit") or 20), 50))
+    except ValueError:
+        limit = 20
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, kind, title, body, read_at, created_at
+            FROM notifications
+            WHERE user_id = %s AND dismissed_at IS NULL
+            ORDER BY created_at DESC LIMIT %s
+            """,
+            (uid, limit),
+        )
+        items = [
+            {
+                "id": r[0], "kind": r[1], "title": r[2], "body": r[3],
+                "read": r[4] is not None, "created_at": r[5].isoformat(),
+            }
+            for r in cur.fetchall()
+        ]
+    return jsonify({"ok": True, "notifications": items})
+
+
+@app.post("/api/driver/notifications/read")
+@driver_only
+def driver_notifications_read(conn, uid):
+    data = body_dict()
+    ids = data.get("ids")
+    with conn.cursor() as cur:
+        if isinstance(ids, list) and ids:
+            clean = [int(i) for i in ids if str(i).isdigit()]
+            cur.execute(
+                "UPDATE notifications SET read_at = NOW() WHERE user_id = %s AND read_at IS NULL AND id = ANY(%s)",
+                (uid, clean),
+            )
+        else:
+            cur.execute(
+                "UPDATE notifications SET read_at = NOW() WHERE user_id = %s AND read_at IS NULL",
+                (uid,),
+            )
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/auth/logout")
+@session_required
+def logout():
+    try:
+        get_redis().delete(session_key(g.session_token))
+    except Exception:
+        log.exception("logout: could not delete session")
+    return jsonify({"ok": True})
 def init_db():
     conn = None
     try:

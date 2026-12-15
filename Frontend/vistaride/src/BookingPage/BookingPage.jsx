@@ -530,7 +530,86 @@ const BookingPage = () => {
   const hasRides = rides.length > 0
 
 
-  if (profile === null) return <div style={{ padding: 24 }}>Loading...</div>
+if (profile === null) {
+  return (
+    <div style={{ minHeight: "100vh", display: "flex", flexDirection: "column", backgroundColor: "#ffffff" }}>
+      <BookingPageHeader />
+
+      <style>{`
+        @keyframes uberSlide {
+          0%   { left: -40%; width: 40%; }
+          50%  { left: 30%;  width: 60%; }
+          100% { left: 100%; width: 40%; }
+        }
+        @keyframes uberMorph {
+          0%   { border-radius: 4px;  transform: rotate(0deg)   scale(1);   }
+          50%  { border-radius: 50%;  transform: rotate(180deg) scale(0.7); }
+          100% { border-radius: 4px;  transform: rotate(360deg) scale(1);   }
+        }
+        @keyframes uberFade {
+          0%, 100% { opacity: 0.35; }
+          50%      { opacity: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .uber-anim { animation: none !important; }
+        }
+      `}</style>
+
+      {/* Thin sliding progress bar */}
+      <div style={{ position: "relative", height: "3px", width: "100%", overflow: "hidden", backgroundColor: "#eeeeee" }}>
+        <div
+          className="uber-anim"
+          style={{
+            position: "absolute",
+            top: 0,
+            height: "100%",
+            backgroundColor: "#000000",
+            animation: "uberSlide 1.4s cubic-bezier(0.65, 0, 0.35, 1) infinite",
+          }}
+        />
+      </div>
+
+      {/* Center loader */}
+      <div
+        role="status"
+        aria-live="polite"
+        style={{
+          flex: 1,
+          display: "flex",
+          flexDirection: "column",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "28px",
+          padding: "24px",
+        }}
+      >
+        <div
+          className="uber-anim"
+          style={{
+            width: "40px",
+            height: "40px",
+            backgroundColor: "#000000",
+            animation: "uberMorph 1.6s cubic-bezier(0.65, 0, 0.35, 1) infinite",
+          }}
+        />
+
+        <p
+          className="uber-anim"
+          style={{
+            margin: 0,
+            fontSize: "15px",
+            fontWeight: 500,
+            letterSpacing: "0.02em",
+            color: "#000000",
+            animation: "uberFade 1.6s ease-in-out infinite",
+          }}
+        >
+          Getting things ready...
+        </p>
+      </div>
+    </div>
+  );
+}
 
   return (
       profile === 'rider' ? (<>
