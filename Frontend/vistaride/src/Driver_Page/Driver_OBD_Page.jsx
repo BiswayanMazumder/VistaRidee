@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import Driver_OBD_Header from './Driver_OBD_Header'
 import { API_BASE_URL, apiGet, apiRequest } from '../Components/StateTransfer'
 import './Driverobdpage.css'
+import Driver_overviewpage from './ApprovedDriverPage/driver_overviewpage'
 
 const API_BASE =API_BASE_URL
 const LOCKED = ['under_review', 'approved', 'active']
@@ -1048,7 +1049,7 @@ const Driver_OBD_Page = () => {
       cancelled = true
     }
   }, [reloadKey])
-
+  const [approved,setapproved]=useState(false);
   useEffect(() => {
     let cancelled = false
     setLoadState((s) => (s === 'ready' ? 'ready' : 'loading'))
@@ -1056,6 +1057,7 @@ const Driver_OBD_Page = () => {
       .then((data) => ({ ok: true, status: 200, data }))
       .catch((err) => ({ ok: false, status: err.status || 0, data: err.data || { error: err.message } }))
       .then((r) => {
+        
       if (cancelled) return
       if (!r.ok || !r.data || !r.data.ok) {
         setLoadError((r.data && r.data.error) || 'We could not load your application. Please try again.')
@@ -1063,6 +1065,8 @@ const Driver_OBD_Page = () => {
         return
       }
       const d = r.data
+      console.log(r.data.status);
+      setapproved(r.data.status);
       setServer(d)
       setDocs(d.documents || {})
       setDocErrors({})
@@ -1249,7 +1253,7 @@ const Driver_OBD_Page = () => {
   }
 
   return (
-    <div className="egvkgfhjcdbf">
+    approved=='approved'?<Driver_overviewpage/>:(<div className="egvkgfhjcdbf">
       <Driver_OBD_Header />
       <main className="dob-main">
         {loadState === 'loading' && (
@@ -1326,7 +1330,7 @@ const Driver_OBD_Page = () => {
           </>
         )}
       </main>
-    </div>
+    </div>)
   )
 }
 

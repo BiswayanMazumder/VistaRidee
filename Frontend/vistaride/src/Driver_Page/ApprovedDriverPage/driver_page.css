@@ -1,0 +1,357 @@
+.driver-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 64px;
+  padding: 0 24px;
+  background-color: #000000;
+  color: #ffffff;
+  font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+  box-sizing: border-box;
+  border-bottom: 1px solid #1a1a1a;
+}
+
+.driver-header * {
+  box-sizing: border-box;
+}
+
+.driver-header-left {
+  display: flex;
+  align-items: center;
+  flex: 1;
+}
+
+.driver-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 216px;
+}
+
+.driver-logo {
+  font-size: 23px;
+  font-weight: 700;
+  letter-spacing: -0.6px;
+  color: #ffffff;
+  line-height: 1;
+}
+
+.driver-badge {
+  background-color: #262626;
+  color: #e5e5e5;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 5px;
+  line-height: 1;
+}
+
+.driver-search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: 360px;
+  height: 38px;
+  background-color: #242424;
+  border-radius: 8px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.driver-search-box:focus-within {
+  background-color: #2b2b2b;
+  border-color: #404040;
+}
+
+.driver-search-icon {
+  width: 16px;
+  height: 16px;
+  color: #8e8e8e;
+  flex-shrink: 0;
+  margin-right: 10px;
+}
+
+.driver-search-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #ffffff;
+  font-size: 13.5px;
+  font-family: inherit;
+}
+
+.driver-search-input::placeholder {
+  color: #8e8e8e;
+}
+
+.driver-header-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.driver-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.driver-status-pill.online {
+  background-color: #0c291b;
+  border: 1px solid #15472e;
+  color: #34d399;
+}
+
+.driver-status-pill.offline {
+  background-color: #262626;
+  border: 1px solid #3a3a3a;
+  color: #a3a3a3;
+}
+
+.driver-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.driver-status-pill.online .driver-status-dot {
+  background-color: #22c55e;
+}
+
+.driver-status-pill.offline .driver-status-dot {
+  background-color: #737373;
+}
+
+.driver-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.driver-toggle-btn.go-offline {
+  background-color: #291215;
+  border: 1px solid #592227;
+  color: #f87171;
+}
+
+.driver-toggle-btn.go-offline:hover {
+  background-color: #38171b;
+}
+
+.driver-toggle-btn.go-online {
+  background-color: #0c291b;
+  border: 1px solid #15472e;
+  color: #34d399;
+}
+
+.driver-toggle-btn.go-online:hover {
+  background-color: #113825;
+}
+
+.driver-power-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.driver-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  background: transparent;
+  border: none;
+  border-radius: 50%;
+  color: #ffffff;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.2s ease;
+}
+
+.driver-icon-btn:hover {
+  background-color: #1f1f1f;
+}
+
+.driver-bell-icon {
+  width: 19px;
+  height: 19px;
+}
+
+.driver-help-icon {
+  width: 20px;
+  height: 20px;
+}
+
+.driver-notification-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 9999px;
+  background-color: #ef4444;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.driver-profile-wrapper {
+  position: relative;
+}
+
+.driver-profile-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: transparent;
+  border: none;
+  padding: 4px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: #ffffff;
+  font-family: inherit;
+  transition: background-color 0.2s ease;
+}
+
+.driver-profile-btn:hover {
+  background-color: #1a1a1a;
+}
+
+.driver-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  object-fit: cover;
+  border: 1px solid #333333;
+}
+
+.driver-profile-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+}
+
+.driver-profile-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+  line-height: 1.2;
+}
+
+.driver-profile-rating {
+  font-size: 11.5px;
+  color: #a3a3a3;
+  line-height: 1.2;
+  margin-top: 2px;
+}
+
+.driver-chevron-icon {
+  width: 15px;
+  height: 15px;
+  color: #a3a3a3;
+  margin-left: 2px;
+  transition: transform 0.2s ease;
+}
+
+.driver-chevron-icon.open {
+  transform: rotate(180deg);
+}
+
+.driver-profile-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 190px;
+  background-color: #171717;
+  border: 1px solid #2e2e2e;
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.5);
+  z-index: 100;
+}
+
+.driver-dropdown-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: #e5e5e5;
+  font-size: 13px;
+  font-family: inherit;
+  padding: 9px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.driver-dropdown-item:hover {
+  background-color: #262626;
+}
+
+.driver-dropdown-item.logout {
+  color: #f87171;
+}
+
+.driver-dropdown-divider {
+  height: 1px;
+  background-color: #2a2a2a;
+  margin: 4px 0;
+}
+
+@media (max-width: 1024px) {
+  .driver-brand {
+    min-width: auto;
+    margin-right: 16px;
+  }
+
+  .driver-search-box {
+    max-width: 240px;
+  }
+}
+
+@media (max-width: 768px) {
+  .driver-header {
+    padding: 0 14px;
+  }
+
+  .driver-search-box,
+  .driver-profile-info {
+    display: none;
+  }
+
+  .driver-header-right {
+    gap: 8px;
+  }
+
+  .driver-status-pill,
+  .driver-toggle-btn {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+}
