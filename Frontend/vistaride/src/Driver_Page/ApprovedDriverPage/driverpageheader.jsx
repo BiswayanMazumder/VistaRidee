@@ -15,25 +15,38 @@ const Driverpageheader = () => {
       <path d="M12 60c2-13 10-19 20-19s18 6 20 19H12z" fill="#1e293b"/>
     </svg>`
     )}`
-    const [profile, setProfile] = useState(null) // null = still loading
+    const [profile, setProfile] = useState(null)
+const [profileLoading, setProfileLoading] = useState(true)
     useEffect(() => {
-        if (!getSession()) {
-            setProfile('none')
-            return undefined
-        }
-        const controller = new AbortController()
-        apiRequest('/api/auth/profile', { signal: controller.signal })
-            .then((data) => {
-                console.log('Profile data:', data)
-                setProfile(data)
-            })
-            .catch((e) => {
-                if (e && e.name === 'AbortError') return
-                setProfile('none')
-            })
-        console.log('Profile', profile)
-        return () => controller.abort()
-    }, [])
+    if (!getSession()) {
+        setProfile(null)
+        setProfileLoading(false)
+        return undefined
+    }
+
+    const controller = new AbortController()
+
+    apiRequest('/api/auth/profile', { signal: controller.signal })
+        .then((data) => {
+            console.log('Profile data:', data)
+
+            // Prevent null or invalid API responses from breaking the UI
+            setProfile(data && typeof data === 'object' ? data : null)
+        })
+        .catch((e) => {
+            if (e?.name === 'AbortError') return
+
+            console.error('Profile fetch error:', e)
+            setProfile(null)
+        })
+        .finally(() => {
+            if (!controller.signal.aborted) {
+                setProfileLoading(false)
+            }
+        })
+
+    return () => controller.abort()
+}, [])
     return (
         <header className="driver-header">
             <div className="driver-header-left">
@@ -120,11 +133,15 @@ const Driverpageheader = () => {
                     >
                         <img
                             src={avatarSvg}
-                            alt="Marcus T."
+                            alt={profile?.name || 'Driver'}
                             className="driver-avatar"
                         />
                         <div className="driver-profile-info">
-                            <span className="driver-profile-name">{profile.name}</span>
+                            <span className="driver-profile-name">
+    {profileLoading
+        ? 'Loading...'
+        : profile?.name || profile?.full_name || 'Driver'}
+</span>
                             <span className="driver-profile-rating">4.96 ★</span>
                         </div>
                         <svg
