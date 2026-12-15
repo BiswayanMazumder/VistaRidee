@@ -26,7 +26,7 @@ try:
 except ImportError:
     h3 = None
 load_dotenv()
-
+# CREATE UNIQUE INDEX IF NOT EXISTS uq_one_active_vehicle ON driver_vehicles (driver_id) WHERE is_active;
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -109,7 +109,252 @@ class ConfigError(Exception):
 
 class PlaceExpired(Exception):
     pass
+"""Driver dashboard tables. Safe to run on every restart.
 
+Needs app_users, ride_types and driver_documents to exist first.
+Money is in INR, distance in km, week/day grouping in IST.
+Note: CREATE TABLE IF NOT EXISTS does not change an existing table. Use ALTER TABLE for later changes.
+"""
+SCHEMA_SQL = """
+ALTER TABLE driver_background_checks ADD COLUMN IF NOT EXISTS aadhaar_last4 TEXT;
+
+ALTER TABLE driver_documents ADD COLUMN IF NOT EXISTS expires_on DATE;
+ALTER TABLE driver_documents ADD COLUMN IF NOT EXISTS vehicle_id BIGINT
+    REFERENCES driver_vehicles(id) ON DELETE SET NULL;
+
+-- Online toggle and "Time Online"
+CREATE TABLE IF NOT EXISTS driver_state (
+    driver_id BIGINT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'offline' CHECK (status IN ('offline','online','on_trip')),
+    lat DOUBLE PRECISION,
+    lng DOUBLE PRECISION,
+    last_seen TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS driver_online_sessions (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ CHECK (ended_at >= started_at)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_one_open_session ON driver_online_sessions (driver_id) WHERE ended_at IS NULL;
+
+-- Trips, incoming requests, ratings
+CREATE TABLE IF NOT EXISTS trips (
+    id BIGSERIAL PRIMARY KEY,
+    trip_code TEXT NOT NULL UNIQUE,
+    rider_id BIGINT NOT NULL REFERENCES app_users(id),
+    driver_id BIGINT REFERENCES app_users(id),
+    vehicle_id BIGINT REFERENCES driver_vehicles(id) ON DELETE SET NULL,
+    ride_type TEXT NOT NULL REFERENCES ride_types(slug),
+    quote_id TEXT,
+    status TEXT NOT NULL DEFAULT 'requested'
+        CHECK (status IN ('requested','accepted','arrived','in_progress','completed','cancelled')),
+    pickup_address TEXT NOT NULL,
+    pickup_lat DOUBLE PRECISION NOT NULL,
+    pickup_lng DOUBLE PRECISION NOT NULL,
+    drop_address TEXT NOT NULL,
+    drop_lat DOUBLE PRECISION NOT NULL,
+    drop_lng DOUBLE PRECISION NOT NULL,
+    distance_km NUMERIC(8,2),
+    duration_min NUMERIC(8,1),
+    rider_note TEXT,
+    surge_multiplier NUMERIC(4,2) NOT NULL DEFAULT 1,
+    rider_total NUMERIC(10,2),
+    base_fare NUMERIC(10,2) NOT NULL DEFAULT 0,
+    distance_time_fare NUMERIC(10,2) NOT NULL DEFAULT 0,
+    surge_amount NUMERIC(10,2) NOT NULL DEFAULT 0,
+    toll NUMERIC(10,2) NOT NULL DEFAULT 0,
+    service_fee NUMERIC(10,2) NOT NULL DEFAULT 0,
+    tip NUMERIC(10,2) NOT NULL DEFAULT 0,
+    driver_payout NUMERIC(10,2) GENERATED ALWAYS AS
+        (base_fare + distance_time_fare + surge_amount + toll + tip - service_fee) STORED,
+    cancelled_by TEXT CHECK (cancelled_by IN ('rider','driver','system')),
+    requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    accepted_at TIMESTAMPTZ,
+    started_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    cancelled_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_trips_driver ON trips (driver_id, requested_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trips_rider ON trips (rider_id, requested_at DESC);
+
+CREATE TABLE IF NOT EXISTS trip_offers (
+    id BIGSERIAL PRIMARY KEY,
+    trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+    driver_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','accepted','rejected','expired')),
+    pickup_distance_km NUMERIC(6,2),
+    pickup_eta_min INTEGER,
+    estimated_payout NUMERIC(10,2),
+    offered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    responded_at TIMESTAMPTZ,
+    UNIQUE (trip_id, driver_id)
+);
+CREATE INDEX IF NOT EXISTS idx_offers_driver ON trip_offers (driver_id, status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_one_accepted_offer ON trip_offers (trip_id) WHERE status = 'accepted';
+
+CREATE TABLE IF NOT EXISTS trip_ratings (
+    trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+    rater_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    ratee_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    stars SMALLINT NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    comment TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (trip_id, rater_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ratings_ratee ON trip_ratings (ratee_id);
+
+-- Banking, payouts, wallet. Never store full account or card numbers.
+CREATE TABLE IF NOT EXISTS payout_methods (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    method_type TEXT NOT NULL CHECK (method_type IN ('bank','card','upi')),
+    provider_name TEXT NOT NULL,
+    last4 TEXT CHECK (length(last4) <= 4),
+    provider_token TEXT,
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_default_payout_method ON payout_methods (driver_id) WHERE is_default AND is_active;
+
+CREATE TABLE IF NOT EXISTS payouts (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id BIGINT NOT NULL REFERENCES app_users(id),
+    method_id BIGINT REFERENCES payout_methods(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('weekly','instant')),
+    period_start DATE,
+    period_end DATE,
+    amount NUMERIC(10,2) NOT NULL CHECK (amount > 0),
+    fee NUMERIC(10,2) NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'processing' CHECK (status IN ('processing','paid','failed')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    paid_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_payouts_driver ON payouts (driver_id, created_at DESC);
+
+-- Balance = SUM(amount). Credits are positive, payouts and fees negative.
+CREATE TABLE IF NOT EXISTS wallet_ledger (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id BIGINT NOT NULL REFERENCES app_users(id),
+    entry_type TEXT NOT NULL
+        CHECK (entry_type IN ('trip','tip','bonus','payout','fee','adjustment')),
+    amount NUMERIC(10,2) NOT NULL,
+    trip_id BIGINT REFERENCES trips(id),
+    payout_id BIGINT REFERENCES payouts(id),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_driver ON wallet_ledger (driver_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_trip ON wallet_ledger (trip_id, entry_type) WHERE trip_id IS NOT NULL;
+
+-- Weekly quest
+CREATE TABLE IF NOT EXISTS incentives (
+    id BIGSERIAL PRIMARY KEY,
+    title TEXT NOT NULL,
+    city TEXT,
+    target_trips INTEGER NOT NULL CHECK (target_trips > 0),
+    bonus NUMERIC(10,2) NOT NULL,
+    starts_at TIMESTAMPTZ NOT NULL,
+    ends_at TIMESTAMPTZ NOT NULL CHECK (ends_at > starts_at)
+);
+CREATE TABLE IF NOT EXISTS incentive_awards (
+    incentive_id BIGINT NOT NULL REFERENCES incentives(id),
+    driver_id BIGINT NOT NULL REFERENCES app_users(id),
+    awarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (incentive_id, driver_id)
+);
+
+-- Tax
+CREATE TABLE IF NOT EXISTS tax_profiles (
+    driver_id BIGINT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+    legal_name TEXT NOT NULL,
+    classification TEXT NOT NULL DEFAULT 'individual',
+    pan_last4 TEXT CHECK (length(pan_last4) <= 4),
+    gstin TEXT,
+    paperless BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS tax_documents (
+    id BIGSERIAL PRIMARY KEY,
+    driver_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    tax_year TEXT NOT NULL,
+    doc_type TEXT NOT NULL,
+    month SMALLINT NOT NULL DEFAULT 0 CHECK (month BETWEEN 0 AND 12),
+    file_name TEXT NOT NULL,
+    content BYTEA,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (driver_id, tax_year, doc_type, month)
+);
+
+-- Inbox, support, settings
+CREATE TABLE IF NOT EXISTS notifications (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    read_at TIMESTAMPTZ,
+    dismissed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications (user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS support_tickets (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    trip_id BIGINT REFERENCES trips(id) ON DELETE SET NULL,
+    subject TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','pending','resolved')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id BIGINT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+    preferences JSONB NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Views for the dashboard cards and charts
+CREATE OR REPLACE VIEW driver_daily_earnings AS
+SELECT driver_id,
+       (completed_at AT TIME ZONE 'Asia/Kolkata')::date AS day,
+       COUNT(*) AS trips,
+       SUM(driver_payout) AS earnings,
+       SUM(tip) AS tips,
+       SUM(surge_amount) AS surge,
+       SUM(distance_km) AS distance_km
+FROM trips
+WHERE status = 'completed' AND driver_id IS NOT NULL
+GROUP BY 1, 2;
+
+CREATE OR REPLACE VIEW driver_stats AS
+SELECT u.id AS driver_id,
+  (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = u.id) AS rating,
+  (SELECT COUNT(*) FROM trip_ratings WHERE ratee_id = u.id) AS rated_trips,
+  (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'accepted')
+          / NULLIF(COUNT(*) FILTER (WHERE status <> 'pending'), 0), 1)
+     FROM trip_offers WHERE driver_id = u.id) AS acceptance_pct,
+  (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE cancelled_by = 'driver') / NULLIF(COUNT(*), 0), 1)
+     FROM trips WHERE driver_id = u.id) AS cancellation_pct,
+  (SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger WHERE driver_id = u.id) AS balance
+FROM app_users u
+WHERE u.user_type = 'driver';
+"""
+
+
+def init_driver_schema(conn):
+    try:
+        with conn.cursor() as cur:
+            # stops two processes (e.g. the debug reloader) creating tables at once
+            cur.execute("SELECT pg_advisory_xact_lock(727401)")
+            print('Table created');
+            cur.execute(SCHEMA_SQL)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 @app.before_request
 def log_request():
@@ -3463,7 +3708,118 @@ def onboarding_admin_allowed():
     supplied = request.headers.get("X-Admin-Token", "")
     return bool(token) and hmac.compare_digest(supplied.encode(), token.encode())
 
+BG_CHECK_PROVIDER = "internal"
+BG_CHECK_STATUS = "clear"   # allowed: submitted, in_review, clear, consider, failed
 
+
+def license_hash(value):
+    key = os.getenv("LICENSE_HASH_KEY") or os.getenv("AADHAAR_ENC_KEY") or ""
+    return hmac.new(key.encode(), value.encode(), hashlib.sha256).hexdigest()
+
+
+def update_or_insert(cur, table, key_col, key_val, cols):
+    """UPDATE the row for key_val; if none exists, INSERT it."""
+    sets = ", ".join(f"{c} = %s" for c in cols)
+    cur.execute(
+        f"UPDATE {table} SET {sets}, updated_at = NOW() WHERE {key_col} = %s",
+        list(cols.values()) + [key_val],
+    )
+    if cur.rowcount == 0:
+        names = [key_col] + list(cols)
+        cur.execute(
+            f"INSERT INTO {table} ({', '.join(names)}, created_at, updated_at) "
+            f"VALUES ({', '.join(['%s'] * len(names))}, NOW(), NOW())",
+            [key_val] + list(cols.values()),
+        )
+
+
+def ensure_driver_application(cur, uid, row):
+    """Create or update the driver_applications row and return its id."""
+    now = datetime.now(timezone.utc)
+    cur.execute(
+        """
+        INSERT INTO driver_applications
+            (user_id, current_step, status,
+             step1_completed_at, step2_completed_at, step3_completed_at, approved_at,
+             checklist_profile_done, checklist_video_watched, checklist_app_downloaded,
+             created_at, updated_at)
+        VALUES (%s, 4, 'approved', %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+        ON CONFLICT (user_id) DO UPDATE SET
+            current_step = 4,
+            status = 'approved',
+            approved_at = EXCLUDED.approved_at,
+            rejected_reason = NULL,
+            step1_completed_at = COALESCE(driver_applications.step1_completed_at, EXCLUDED.step1_completed_at),
+            step2_completed_at = COALESCE(driver_applications.step2_completed_at, EXCLUDED.step2_completed_at),
+            step3_completed_at = COALESCE(driver_applications.step3_completed_at, EXCLUDED.step3_completed_at),
+            updated_at = NOW()
+        RETURNING id
+        """,
+        (
+            uid, now, now, now, now,
+            bool(row.get("account_completed")),
+            bool(row.get("training_watched")),
+            bool(row.get("app_downloaded")),
+        ),
+    )
+    return cur.fetchone()[0]
+
+
+def push_approved_driver_data(cur, uid):
+    row = fetch_onboarding(cur, uid)
+    if not row:
+        raise ValueError(f"no onboarding row for user {uid}")
+
+    app_id = ensure_driver_application(cur, uid, row)
+
+    # 1) driver_profile (keyed by user_id)
+    update_or_insert(cur, "driver_profile", "user_id", uid, {
+        "full_name": row.get("full_name") or "",
+        "email": row.get("email"),
+        "phone": row.get("phone"),
+        "city": row.get("city"),
+        "referral_code": row.get("referral") or None,
+        "ride_type": row.get("vehicle_type"),
+        "approved_at": datetime.now(timezone.utc),
+    })
+
+    # 2) driver_vehicles (keyed by driver_applications.id)
+    update_or_insert(cur, "driver_vehicles", "application_id", app_id, {
+        "make_model": row.get("vehicle_model") or "",
+        "license_plate": row.get("plate") or "",
+    })
+
+    # 3) driver_background_checks (keyed by driver_applications.id)
+    lic = row.get("license_number") or ""
+    update_or_insert(cur, "driver_background_checks", "application_id", app_id, {
+        "provider": BG_CHECK_PROVIDER,
+        "aadhaar_last4": row.get("aadhaar_last4"),
+        "date_of_birth": row.get("dob"),
+        "license_number_last4": lic[-4:] if lic else None,
+        "license_number_hash": license_hash(lic) if lic else None,
+        "license_state": row.get("issuing_state") or "",
+        "consent_background_check": bool(row.get("consent_check")),
+        "consent_fcra_disclosure": bool(row.get("consent_rights")),
+        "consent_electronic": bool(row.get("consent_electronic")),
+        "signature_name": row.get("signature") or "",
+        "signed_at": row.get("consented_at") or datetime.now(timezone.utc),
+        "signed_ip": row.get("consent_ip"),
+        "status": BG_CHECK_STATUS,
+        "submitted_at": row.get("submitted_at") or datetime.now(timezone.utc),
+        "completed_at": datetime.now(timezone.utc),
+    })
+    
+    # 4) driver_documents: link vehicle documents to the new vehicle row
+    cur.execute("SELECT id FROM driver_vehicles WHERE application_id = %s", (app_id,))
+    vehicle = cur.fetchone()
+    if vehicle:
+        cur.execute(
+            """
+            UPDATE driver_documents SET vehicle_id = %s
+            WHERE user_id = %s AND doc_type IN ('insurance', 'rc', 'puc')
+            """,
+            (vehicle[0], uid),
+        )
 @app.post("/api/driver/onboarding/admin/review")
 @onboarding_endpoint
 def onboarding_admin_review(conn):
@@ -3506,6 +3862,8 @@ def onboarding_admin_review(conn):
             "UPDATE driver_documents SET status = %s, review_note = %s WHERE user_id = %s",
             ("verified" if decision == "approved" else "rejected", note, target),
         )
+        if decision == "approved":
+            push_approved_driver_data(cur, target)
     conn.commit()
     return jsonify({"ok": True, "status": decision})
 
@@ -3531,6 +3889,24 @@ def onboarding_admin_document(conn, target, doc_type):
         mimetype=content_type,
         headers={"Content-Disposition": f'inline; filename="{file_name}"', "Cache-Control": "no-store"},
     )
+def init_db():
+    conn = None
+    try:
+        conn = db_connect()
+        ensure_login_schema(conn)
+        ensure_onboarding_schema(conn)
+        ensure_ride_schema(conn)
+        init_driver_schema(conn)
+        log.info("startup: database schema ready")
+    except Exception:
+        log.exception("startup: database schema setup failed")
+    finally:
+        if conn:
+            conn.close()
+
+
+init_db()
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
     log.info("startup: listening on 0.0.0.0:%s", port)
