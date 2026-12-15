@@ -16,8 +16,58 @@ const RIDE_TYPES = [
 
 const BIAS_RADIUS = 30000
 const API_BASE = API_BASE_URL
+const DRIVER_POLL_MS = 5000
+const CDN = 'https://d1a3f4spazzrp4.cloudfront.net/car-types/'
+
+const DRIVER_ICONS = {
+  hatch: CDN + 'mapIconsStandard/car_general_hatch_2d.png',
+  sedan: CDN + 'map70px/product/map-uberx.png',
+  suv: CDN + 'mapIconsStandard/car_general_suv_2d.png',
+  go: CDN + 'mapIconsStandard/car_go_2d.png',
+  moto: CDN + 'mapIconsStandard/car_moto_2d.png',
+}
+
+const RIDE_ICON_MAP = {
+  go: 'hatch',
+  premier: 'sedan',
+  xl: 'suv',
+  go_priority: 'go',
+  auto: 'go',
+  non_ac_saver: 'hatch',
+  parcel_mini_3w: 'go',
+  bike: 'moto',
+  parcel_bike: 'moto',
+  parcel_scooter: 'moto',
+}
+
+const iconKeyFor = (type) => RIDE_ICON_MAP[type] || 'hatch'
+
+const bearing = (a, b) => {
+  const rad = Math.PI / 180
+  const dLng = (b.lng - a.lng) * rad
+  const y = Math.sin(dLng) * Math.cos(b.lat * rad)
+  const x =
+    Math.cos(a.lat * rad) * Math.sin(b.lat * rad) -
+    Math.sin(a.lat * rad) * Math.cos(b.lat * rad) * Math.cos(dLng)
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360
+}
+
+const hasMoved = (a, b) => Math.abs(a.lat - b.lat) > 0.000005 || Math.abs(a.lng - b.lng) > 0.000005
+
+const hashHeading = (id) => {
+  let h = 0
+  for (let i = 0; i < id.length; i += 1) h = (h * 31 + id.charCodeAt(i)) % 360
+  return h
+}
+
+const approxMeters = (a, b) => {
+  const dLat = (a.lat - b.lat) * 111320
+  const dLng = (a.lng - b.lng) * 111320 * Math.cos((a.lat * Math.PI) / 180)
+  return Math.sqrt(dLat * dLat + dLng * dLng)
+}
 
 let mapsPromise = null
+let overlayClasses = null
 
 const installBootstrap = () => {
   const c = 'google'
@@ -72,14 +122,120 @@ const loadMaps = () => {
   return mapsPromise
 }
 
+const getOverlayClasses = () => {
+  if (overlayClasses) return overlayClasses
+  const g = window.google.maps
 
+  class DriverOverlay extends g.OverlayView {
+    constructor(position, type, heading) {
+      super()
+      this.position = new g.LatLng(position.lat, position.lng)
+      this.type = type
+      this.heading = heading
+      this.div = null
+      this.img = null
+    }
+
+    onAdd() {
+      const key = iconKeyFor(this.type)
+      const size = key === 'moto' ? 30 : 42
+      this.div = document.createElement('div')
+      this.div.className = 'vr-driver'
+      this.div.style.width = size + 'px'
+      this.div.style.height = size + 'px'
+      this.div.style.marginLeft = -size / 2 + 'px'
+      this.div.style.marginTop = -size / 2 + 'px'
+      this.img = document.createElement('img')
+      this.img.src = DRIVER_ICONS[key]
+      this.img.alt = ''
+      this.img.draggable = false
+      this.img.style.transform = 'rotate(' + this.heading + 'deg)'
+      this.div.appendChild(this.img)
+      this.getPanes().markerLayer.appendChild(this.div)
+    }
+
+    draw() {
+      const projection = this.getProjection()
+      if (!projection || !this.div) return
+      const point = projection.fromLatLngToDivPixel(this.position)
+      if (!point) return
+      this.div.style.left = point.x + 'px'
+      this.div.style.top = point.y + 'px'
+    }
+
+    onRemove() {
+      if (this.div && this.div.parentNode) this.div.parentNode.removeChild(this.div)
+      this.div = null
+      this.img = null
+    }
+
+    update(position, heading) {
+      this.position = new g.LatLng(position.lat, position.lng)
+      this.heading = heading
+      if (this.img) this.img.style.transform = 'rotate(' + heading + 'deg)'
+      this.draw()
+    }
+  }
+
+  class PickupOverlay extends g.OverlayView {
+    constructor(position, text) {
+      super()
+      this.position = new g.LatLng(position.lat, position.lng)
+      this.text = text
+      this.div = null
+      this.label = null
+    }
+
+    onAdd() {
+      this.div = document.createElement('div')
+      this.div.className = 'vr-pickup'
+      const dot = document.createElement('span')
+      dot.className = 'vr-pickup-dot'
+      const card = document.createElement('div')
+      card.className = 'vr-pickup-card'
+      this.label = document.createElement('span')
+      this.label.textContent = this.text
+      const chev = document.createElement('b')
+      chev.textContent = '›'
+      card.appendChild(this.label)
+      card.appendChild(chev)
+      this.div.appendChild(dot)
+      this.div.appendChild(card)
+      this.getPanes().floatPane.appendChild(this.div)
+    }
+
+    draw() {
+      const projection = this.getProjection()
+      if (!projection || !this.div) return
+      const point = projection.fromLatLngToDivPixel(this.position)
+      if (!point) return
+      this.div.style.left = point.x + 'px'
+      this.div.style.top = point.y + 'px'
+    }
+
+    onRemove() {
+      if (this.div && this.div.parentNode) this.div.parentNode.removeChild(this.div)
+      this.div = null
+      this.label = null
+    }
+
+    update(position, text) {
+      this.position = new g.LatLng(position.lat, position.lng)
+      this.text = text
+      if (this.label) this.label.textContent = text
+      this.draw()
+    }
+  }
+
+  overlayClasses = { DriverOverlay, PickupOverlay }
+  return overlayClasses
+}
 
 const formatTime = (date) =>
   date.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true })
 
 const PlaceInput = ({ value, onChange, onSelect, placeholder, iconClass, bias }) => {
   const [suggestions, setSuggestions] = useState([])
-  const [rideTypes, setRideTypes] = useState([])
   const [open, setOpen] = useState(false)
   const tokenRef = useRef(null)
   const serviceRef = useRef(null)
@@ -209,30 +365,7 @@ const BackArrow = () => (
   </svg>
 )
 
-const Chips = () => (
-  <div className="vr-chips">
-    {/* <button className="vr-chip" type="button">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2" strokeLinecap="round">
-        <circle cx="12" cy="12" r="9" />
-        <path d="M12 7v5l3 2" />
-      </svg>
-      Pickup now
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M6 9l6 6 6-6" />
-      </svg>
-    </button>
-    <button className="vr-chip" type="button">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2" strokeLinecap="round">
-        <circle cx="12" cy="8" r="4" />
-        <path d="M4 21c0-4 4-6 8-6s8 2 8 6" />
-      </svg>
-      For me
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M6 9l6 6 6-6" />
-      </svg>
-    </button> */}
-  </div>
-)
+const Chips = () => <div className="vr-chips" />
 
 const BookingPage = () => {
   const mapDivRef = useRef(null)
@@ -243,6 +376,11 @@ const BookingPage = () => {
   const userCircleRef = useRef(null)
   const firstFixRef = useRef(true)
   const pendingBoundsRef = useRef(null)
+  const driverOverlaysRef = useRef(new Map())
+  const driverPosRef = useRef(new Map())
+  const pickupLabelRef = useRef(null)
+  const centerRef = useRef(null)
+  const zoomTimerRef = useRef(null)
 
   const [pickupText, setPickupText] = useState('')
   const [dropText, setDropText] = useState('')
@@ -257,7 +395,17 @@ const BookingPage = () => {
   const [requested, setRequested] = useState(false)
   const [mapReady, setMapReady] = useState(false)
   const [userLoc, setUserLoc] = useState(null)
-    const [profile, setProfile] = useState(null) // null = still loading
+  const [profile, setProfile] = useState(null)
+  const [rideTypes, setRideTypes] = useState([])
+
+  const hasRides = rides.length > 0
+  const center = pickup ? { lat: pickup.lat, lng: pickup.lng } : userLoc
+  const centerKey = center ? center.lat.toFixed(3) + ':' + center.lng.toFixed(3) : ''
+
+  useEffect(() => {
+    centerRef.current = center
+  })
+
   useEffect(() => {
     if (!getSession()) {
       setProfile('none')
@@ -272,14 +420,15 @@ const BookingPage = () => {
       })
     return () => controller.abort()
   }, [])
-  const navigate = useNavigate();
+
+  const navigate = useNavigate()
+
   useEffect(() => {
     document.title = 'Request a ride with Vistaride'
   }, [])
-  const [rideTypes, setRideTypes] = useState([])
+
   useEffect(() => {
     let cancelled = false
-    // if (profile !== 'rider') return undefined
     apiGet('/api/rides/types')
       .then((d) => {
         if (!cancelled && d.types && d.types.length) setRideTypes(d.types)
@@ -288,8 +437,9 @@ const BookingPage = () => {
     return () => {
       cancelled = true
     }
-  },[])
-    useEffect(() => {
+  }, [])
+
+  useEffect(() => {
     if (profile !== 'rider') return undefined
     let cancelled = false
     loadMaps()
@@ -304,6 +454,15 @@ const BookingPage = () => {
           zoomControl: true,
           clickableIcons: true,
         })
+        mapRef.current.addListener('zoom_changed', () => {
+          const el = mapDivRef.current
+          if (!el) return
+          el.classList.add('vr-zooming')
+          clearTimeout(zoomTimerRef.current)
+          zoomTimerRef.current = setTimeout(() => {
+            if (mapDivRef.current) mapDivRef.current.classList.remove('vr-zooming')
+          }, 600)
+        })
         setMapReady(true)
       })
       .catch((e) => {
@@ -316,7 +475,7 @@ const BookingPage = () => {
   }, [profile])
 
   useEffect(() => {
-    if (!mapReady || !navigator.geolocation) return
+    if (!mapReady || !navigator.geolocation) return undefined
     const g = window.google.maps
 
     const reverseGeocode = async (loc) => {
@@ -327,7 +486,7 @@ const BookingPage = () => {
           const parts = results[0].formatted_address.split(',')
           return parts.slice(0, 2).join(',').trim()
         }
-      } catch (e) { }
+      } catch (e) {}
       return 'Current location'
     }
 
@@ -375,12 +534,116 @@ const BookingPage = () => {
           setPickupText((prev) => prev || label)
         }
       },
-      () => { },
+      () => {},
       { enableHighAccuracy: true, maximumAge: 10000, timeout: 15000 }
     )
 
     return () => navigator.geolocation.clearWatch(watchId)
   }, [mapReady])
+
+  const clearDrivers = useCallback(() => {
+    driverOverlaysRef.current.forEach((o) => o.setMap(null))
+    driverOverlaysRef.current.clear()
+    driverPosRef.current.clear()
+  }, [])
+
+  const applyDrivers = useCallback((list) => {
+    if (!mapRef.current || !window.google) return
+    const { DriverOverlay } = getOverlayClasses()
+    const overlays = driverOverlaysRef.current
+    const last = driverPosRef.current
+    const seen = new Set()
+
+    list.forEach((d) => {
+      seen.add(d.id)
+      const pos = { lat: d.lat, lng: d.lng }
+      const prev = last.get(d.id)
+      let heading = prev ? prev.heading : hashHeading(d.id)
+      if (prev && hasMoved(prev, pos)) heading = bearing(prev, pos)
+      last.set(d.id, { lat: pos.lat, lng: pos.lng, heading })
+      const existing = overlays.get(d.id)
+      if (existing) {
+        existing.update(pos, heading)
+      } else {
+        const overlay = new DriverOverlay(pos, d.type, heading)
+        overlay.setMap(mapRef.current)
+        overlays.set(d.id, overlay)
+      }
+    })
+
+    overlays.forEach((overlay, id) => {
+      if (!seen.has(id)) {
+        overlay.setMap(null)
+        overlays.delete(id)
+        last.delete(id)
+      }
+    })
+  }, [])
+
+  useEffect(() => {
+    if (profile !== 'rider' || !mapReady || hasRides || !centerKey) {
+      clearDrivers()
+      return undefined
+    }
+    let cancelled = false
+    let timer = null
+
+    const tick = async () => {
+      const c = centerRef.current
+      if (c) {
+        try {
+          const data = await apiGet('/api/drivers/nearby?lat=' + c.lat + '&lng=' + c.lng)
+          if (!cancelled) applyDrivers(data.drivers || [])
+        } catch (e) {
+          console.error('Nearby drivers error:', e)
+        }
+      }
+      if (!cancelled) timer = setTimeout(tick, DRIVER_POLL_MS)
+    }
+
+    tick()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [profile, mapReady, hasRides, centerKey, applyDrivers, clearDrivers])
+
+  useEffect(() => {
+    if (!mapReady || !window.google) return
+    if (!pickup || hasRides) {
+      if (pickupLabelRef.current) {
+        pickupLabelRef.current.setMap(null)
+        pickupLabelRef.current = null
+      }
+      return
+    }
+    const { PickupOverlay } = getOverlayClasses()
+    const pos = { lat: pickup.lat, lng: pickup.lng }
+    const text = 'From ' + pickup.label
+    if (pickupLabelRef.current) {
+      pickupLabelRef.current.update(pos, text)
+    } else {
+      pickupLabelRef.current = new PickupOverlay(pos, text)
+      pickupLabelRef.current.setMap(mapRef.current)
+    }
+  }, [mapReady, pickup, hasRides])
+
+  useEffect(() => {
+    if (!userMarkerRef.current) return
+    const sameSpot = pickup && userLoc && !hasRides && approxMeters(pickup, userLoc) < 40
+    userMarkerRef.current.setVisible(!sameSpot)
+  }, [pickup, userLoc, hasRides])
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(zoomTimerRef.current)
+      clearDrivers()
+      if (pickupLabelRef.current) {
+        pickupLabelRef.current.setMap(null)
+        pickupLabelRef.current = null
+      }
+    }
+  }, [clearDrivers])
 
   const goToMyLocation = () => {
     if (!mapRef.current || !userLoc) return
@@ -478,18 +741,20 @@ const BookingPage = () => {
 
       const now = new Date()
       const catalog = rideTypes.length ? rideTypes : RIDE_TYPES
-      const list = catalog.map((ride) => {
-        const q = quote.rides.find((x) => x.id === ride.id)
-        if (!q) return null
-        return {
-          ...ride,
-          fare: q.fare,
-          pickupEta: q.pickup_eta_min,
-          surgeMultiplier: q.surge_multiplier,
-          breakdown: q.breakdown,
-          arrival: new Date(now.getTime() + q.pickup_eta_min * 60000),
-        }
-      }).filter(Boolean)
+      const list = catalog
+        .map((ride) => {
+          const q = quote.rides.find((x) => x.id === ride.id)
+          if (!q) return null
+          return {
+            ...ride,
+            fare: q.fare,
+            pickupEta: q.pickup_eta_min,
+            surgeMultiplier: q.surge_multiplier,
+            breakdown: q.breakdown,
+            arrival: new Date(now.getTime() + q.pickup_eta_min * 60000),
+          }
+        })
+        .filter(Boolean)
       if (!list.length) throw new Error('No prices returned')
 
       drawRoute(r.overview_path, pickup, drop)
@@ -515,7 +780,7 @@ const BookingPage = () => {
   }
 
   useEffect(() => {
-    if (!mapRef.current || !window.google) return
+    if (!mapRef.current || !window.google) return undefined
     const t = setTimeout(() => {
       window.google.maps.event.trigger(mapRef.current, 'resize')
       if (pendingBoundsRef.current) {
@@ -527,92 +792,88 @@ const BookingPage = () => {
   }, [route])
 
   const selected = rides.find((r) => r.id === selectedId)
-  const hasRides = rides.length > 0
 
+  if (profile === null) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', backgroundColor: '#ffffff' }}>
+        <BookingPageHeader />
 
-if (profile === null) {
-  return (
-    <div style={{ minHeight: "100vh", display: "flex", flexDirection: "column", backgroundColor: "#ffffff" }}>
-      <BookingPageHeader />
+        <style>{`
+          @keyframes uberSlide {
+            0%   { left: -40%; width: 40%; }
+            50%  { left: 30%;  width: 60%; }
+            100% { left: 100%; width: 40%; }
+          }
+          @keyframes uberMorph {
+            0%   { border-radius: 4px;  transform: rotate(0deg)   scale(1);   }
+            50%  { border-radius: 50%;  transform: rotate(180deg) scale(0.7); }
+            100% { border-radius: 4px;  transform: rotate(360deg) scale(1);   }
+          }
+          @keyframes uberFade {
+            0%, 100% { opacity: 0.35; }
+            50%      { opacity: 1; }
+          }
+          @media (prefers-reduced-motion: reduce) {
+            .uber-anim { animation: none !important; }
+          }
+        `}</style>
 
-      <style>{`
-        @keyframes uberSlide {
-          0%   { left: -40%; width: 40%; }
-          50%  { left: 30%;  width: 60%; }
-          100% { left: 100%; width: 40%; }
-        }
-        @keyframes uberMorph {
-          0%   { border-radius: 4px;  transform: rotate(0deg)   scale(1);   }
-          50%  { border-radius: 50%;  transform: rotate(180deg) scale(0.7); }
-          100% { border-radius: 4px;  transform: rotate(360deg) scale(1);   }
-        }
-        @keyframes uberFade {
-          0%, 100% { opacity: 0.35; }
-          50%      { opacity: 1; }
-        }
-        @media (prefers-reduced-motion: reduce) {
-          .uber-anim { animation: none !important; }
-        }
-      `}</style>
+        <div style={{ position: 'relative', height: '3px', width: '100%', overflow: 'hidden', backgroundColor: '#eeeeee' }}>
+          <div
+            className="uber-anim"
+            style={{
+              position: 'absolute',
+              top: 0,
+              height: '100%',
+              backgroundColor: '#000000',
+              animation: 'uberSlide 1.4s cubic-bezier(0.65, 0, 0.35, 1) infinite',
+            }}
+          />
+        </div>
 
-      {/* Thin sliding progress bar */}
-      <div style={{ position: "relative", height: "3px", width: "100%", overflow: "hidden", backgroundColor: "#eeeeee" }}>
         <div
-          className="uber-anim"
+          role="status"
+          aria-live="polite"
           style={{
-            position: "absolute",
-            top: 0,
-            height: "100%",
-            backgroundColor: "#000000",
-            animation: "uberSlide 1.4s cubic-bezier(0.65, 0, 0.35, 1) infinite",
-          }}
-        />
-      </div>
-
-      {/* Center loader */}
-      <div
-        role="status"
-        aria-live="polite"
-        style={{
-          flex: 1,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: "28px",
-          padding: "24px",
-        }}
-      >
-        <div
-          className="uber-anim"
-          style={{
-            width: "40px",
-            height: "40px",
-            backgroundColor: "#000000",
-            animation: "uberMorph 1.6s cubic-bezier(0.65, 0, 0.35, 1) infinite",
-          }}
-        />
-
-        <p
-          className="uber-anim"
-          style={{
-            margin: 0,
-            fontSize: "15px",
-            fontWeight: 500,
-            letterSpacing: "0.02em",
-            color: "#000000",
-            animation: "uberFade 1.6s ease-in-out infinite",
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '28px',
+            padding: '24px',
           }}
         >
-          Getting things ready...
-        </p>
-      </div>
-    </div>
-  );
-}
+          <div
+            className="uber-anim"
+            style={{
+              width: '40px',
+              height: '40px',
+              backgroundColor: '#000000',
+              animation: 'uberMorph 1.6s cubic-bezier(0.65, 0, 0.35, 1) infinite',
+            }}
+          />
 
-  return (
-      profile === 'rider' ? (<>
+          <p
+            className="uber-anim"
+            style={{
+              margin: 0,
+              fontSize: '15px',
+              fontWeight: 500,
+              letterSpacing: '0.02em',
+              color: '#000000',
+              animation: 'uberFade 1.6s ease-in-out infinite',
+            }}
+          >
+            Getting things ready...
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  return profile === 'rider' ? (
+    <>
       <div>
         <BookingPageHeader />
         <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
@@ -727,8 +988,9 @@ if (profile === null) {
           </div>
         </div>
       </div>
-    </>) : <Driver_OBD_Page />
-    
+    </>
+  ) : (
+    <Driver_OBD_Page />
   )
 }
 

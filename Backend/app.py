@@ -2186,22 +2186,46 @@ def pricing_quote_lookup(quote_id):
         return error("This price has expired. Please search again.", 404)
     return jsonify(data)
 @app.post("/api/driver/heartbeat")
-@session_required
-def driver_heartbeat():
-    data = request.get_json(silent=True) or {}
+# @driver_only
+def driver_heartbeat(conn, uid):
+    data = body_dict()
     c = valid_coords(data.get("lat"), data.get("lng"))
-    product_id = str(data.get("product_id") or "").strip()
-    if not c or not product_id:
-        return error("lat, lng and product_id are required.")
-    try:
-        r = get_redis()
-    except ConfigError:
-        r = None
-    record_driver_heartbeat(
-        r, str(g.session_user["user_id"]), product_id, c[0], c[1],
-        bool(data.get("available", True)),
-    )
-    return jsonify({"ok": True})
+    if not c:
+        return error("Valid 'lat' and 'lng' are required.")
+    heading = pick_float(data, "heading")
+    speed = pick_float(data, "speed")
+    if heading is not None and not (0 <= heading < 360):
+        heading = None
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE driver_state
+            SET lat = %s, lng = %s, heading = %s, speed_mps = %s,
+                last_seen = NOW(), updated_at = NOW()
+            WHERE driver_id = %s AND status IN ('online', 'on_trip')
+            RETURNING status
+            """,
+            (c[0], c[1], heading, speed, uid),
+        )
+        row = cur.fetchone()
+        if not row:
+            conn.rollback()
+            return error("You are offline.", 409)
+        status = row[0]
+        cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
+        prof = cur.fetchone()
+    conn.commit()
+
+    # Best effort: keep the surge supply index fresh (only idle drivers count as supply)
+    if prof and prof[0]:
+        try:
+            record_driver_heartbeat(
+                get_redis(), str(uid), prof[0], c[0], c[1], available=(status == "online")
+            )
+        except Exception:
+            log.exception("driver_heartbeat: supply update skipped")
+    return jsonify({"ok": True, "status": status})
 
 
 @app.post("/api/pricing/quote/<quote_id>/confirm")
@@ -4554,6 +4578,81 @@ def driver_instant_payout(conn, uid):
             "status": "processing",
         }
     )
+NEARBY_RADIUS_KM = max(0.5, min(float(os.getenv("NEARBY_RADIUS_KM") or "5"), 25.0))
+NEARBY_STALE_SECONDS = int(os.getenv("NEARBY_STALE_SECONDS") or "120")
+NEARBY_MAX_DRIVERS = int(os.getenv("NEARBY_MAX_DRIVERS") or "25")
+
+
+def public_driver_id(driver_id):
+    key = os.getenv("DRIVER_PUBLIC_ID_KEY") or os.getenv("OTP_SECRET") or "vistaride"
+    return hmac.new(key.encode(), str(driver_id).encode(), hashlib.sha256).hexdigest()[:12]
+
+
+@app.get("/api/drivers/nearby")
+@session_required
+def nearby_drivers():
+    c = valid_coords(request.args.get("lat"), request.args.get("lng"))
+    if not c:
+        return error("Valid 'lat' and 'lng' are required.")
+    lat, lng = c
+    try:
+        radius_km = max(0.5, min(float(request.args.get("radius_km") or NEARBY_RADIUS_KM), 25.0))
+    except ValueError:
+        radius_km = NEARBY_RADIUS_KM
+
+    lat_delta = radius_km / 111.32
+    lng_delta = radius_km / (111.32 * max(math.cos(math.radians(lat)), 0.01))
+
+    conn = None
+    try:
+        conn = db_connect()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT ds.driver_id, ds.lat, ds.lng, COALESCE(dp.ride_type, 'go')
+                FROM driver_state ds
+                LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
+                WHERE ds.status = 'online'
+                  AND ds.lat BETWEEN %s AND %s
+                  AND ds.lng BETWEEN %s AND %s
+                LIMIT 200
+                """,
+                (lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta),
+            )
+            rows = cur.fetchall()
+    except ConfigError as e:
+        return error(str(e), 500)
+    except psycopg2.OperationalError:
+        log.exception("nearby_drivers: database connection failed")
+        return error("Could not reach the database right now.", 503)
+    except Exception:
+        log.exception("nearby_drivers: unexpected failure")
+        return error("Could not load nearby drivers.", 500)
+    finally:
+        if conn:
+            conn.close()
+
+    found = []
+    for driver_id, dlat, dlng, ride_type in rows:
+        if dlat is None or dlng is None:
+            continue
+        dist = haversine_km(lat, lng, dlat, dlng)
+        if dist <= radius_km:
+            found.append((dist, driver_id, dlat, dlng, ride_type))
+    found.sort(key=lambda x: x[0])
+
+    drivers = [
+        {
+            "id": public_driver_id(driver_id),
+            "lat": round(dlat, 6),
+            "lng": round(dlng, 6),
+            "type": ride_type,
+        }
+        for _, driver_id, dlat, dlng, ride_type in found[:NEARBY_MAX_DRIVERS]
+    ]
+    resp = jsonify({"ok": True, "drivers": drivers})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 init_db()
 
 if __name__ == "__main__":
