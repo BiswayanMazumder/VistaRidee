@@ -987,3 +987,23 @@
         padding: 6px 10px;
     }
 }
+.vr-ride-disabled {
+    opacity: 0.45;
+    filter: grayscale(1);
+    cursor: not-allowed;
+}
+
+.vr-ride-disabled:hover {
+    background: transparent;
+}
+
+.vr-unavail {
+    color: #b00020;
+    font-weight: 500;
+}
+
+.vr-request:disabled {
+    background: #cfcfcf;
+    color: #777;
+    cursor: not-allowed;
+}

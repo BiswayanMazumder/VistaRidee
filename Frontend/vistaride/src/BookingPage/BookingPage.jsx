@@ -580,8 +580,10 @@ const BookingPage = () => {
     })
   }, [])
 
+  const driverType = hasRides ? selectedId : ''
+
   useEffect(() => {
-    if (profile !== 'rider' || !mapReady || hasRides || !centerKey) {
+    if (profile !== 'rider' || !mapReady || !centerKey || (hasRides && !driverType)) {
       clearDrivers()
       return undefined
     }
@@ -592,7 +594,10 @@ const BookingPage = () => {
       const c = centerRef.current
       if (c) {
         try {
-          const data = await apiGet('/api/drivers/nearby?lat=' + c.lat + '&lng=' + c.lng)
+          const url =
+            '/api/drivers/nearby?lat=' + c.lat + '&lng=' + c.lng +
+            (driverType ? '&type=' + encodeURIComponent(driverType) : '')
+          const data = await apiGet(url)
           if (!cancelled) applyDrivers(data.drivers || [])
         } catch (e) {
           console.error('Nearby drivers error:', e)
@@ -606,7 +611,7 @@ const BookingPage = () => {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [profile, mapReady, hasRides, centerKey, applyDrivers, clearDrivers])
+  }, [profile, mapReady, hasRides, driverType, centerKey, applyDrivers, clearDrivers])
 
   useEffect(() => {
     if (!mapReady || !window.google) return
@@ -745,13 +750,19 @@ const BookingPage = () => {
         .map((ride) => {
           const q = quote.rides.find((x) => x.id === ride.id)
           if (!q) return null
+          const available = q.available !== false && q.pickup_eta_min != null
           return {
             ...ride,
+            tag: null,
             fare: q.fare,
+            available,
             pickupEta: q.pickup_eta_min,
+            nearestKm: q.nearest_driver_km,
+            driversNearby: q.drivers_nearby || 0,
+            fastest: quote.fastest_id === ride.id,
             surgeMultiplier: q.surge_multiplier,
             breakdown: q.breakdown,
-            arrival: new Date(now.getTime() + q.pickup_eta_min * 60000),
+            arrival: available ? new Date(now.getTime() + q.pickup_eta_min * 60000) : null,
           }
         })
         .filter(Boolean)
@@ -767,7 +778,8 @@ const BookingPage = () => {
         validUntil: quote.valid_until,
       })
       setRides(list)
-      setSelectedId(list[0].id)
+      const firstAvailable = list.find((x) => x.available)
+      setSelectedId(firstAvailable ? firstAvailable.id : null)
     } catch (e) {
       console.error('Route error:', e)
       setError('Could not fetch route: ' + (e && e.message ? e.message : 'unknown error'))
@@ -933,8 +945,14 @@ const BookingPage = () => {
                     <React.Fragment key={ride.id}>
                       {showSection && <h3 className="vr-section">{ride.section}</h3>}
                       <div
-                        className={ride.id === selectedId ? 'vr-ride vr-ride-active' : 'vr-ride'}
+                        className={
+                          'vr-ride' +
+                          (ride.id === selectedId ? ' vr-ride-active' : '') +
+                          (ride.available ? '' : ' vr-ride-disabled')
+                        }
+                        aria-disabled={!ride.available}
                         onClick={() => {
+                          if (!ride.available) return
                           setSelectedId(ride.id)
                           setRequested(false)
                         }}
@@ -947,13 +965,21 @@ const BookingPage = () => {
                             {ride.name}
                             {ride.seats > 0 && <span className="vr-seats"> 👤 {ride.seats}</span>}
                           </div>
-                          <div className="vr-ride-price-m">₹{ride.fare.toFixed(2)}</div>
-                          <div className="vr-ride-time">
-                            {formatTime(ride.arrival)} · {ride.pickupEta} min
-                          </div>
-                          {ride.tag ? <span className="vr-tag">⚡ {ride.tag}</span> : <div className="vr-ride-desc">{ride.desc}</div>}
+                          <div className="vr-ride-price-m">{ride.available ? '₹' + ride.fare.toFixed(2) : 'Unavailable'}</div>
+                          {ride.available ? (
+                            <div className="vr-ride-time">
+                              {formatTime(ride.arrival)} · {ride.pickupEta} min
+                            </div>
+                          ) : (
+                            <div className="vr-ride-time vr-unavail">No drivers nearby</div>
+                          )}
+                          {ride.available && ride.fastest ? (
+                            <span className="vr-tag">⚡ Faster</span>
+                          ) : (
+                            <div className="vr-ride-desc">{ride.desc}</div>
+                          )}
                         </div>
-                        <div className="vr-ride-price">₹{ride.fare.toFixed(2)}</div>
+                        <div className="vr-ride-price">{ride.available ? '₹' + ride.fare.toFixed(2) : '—'}</div>
                       </div>
                     </React.Fragment>
                   )
@@ -967,8 +993,18 @@ const BookingPage = () => {
                     <path d="M9 6l6 6-6 6" />
                   </svg>
                 </div>
-                <button className="vr-request" onClick={() => setRequested(true)}>
-                  {requested ? 'Finding your driver...' : `Request ${selected ? selected.name : ''}`}
+                <button
+                  className="vr-request"
+                  disabled={!selected || !selected.available}
+                  onClick={() => {
+                    if (selected && selected.available) setRequested(true)
+                  }}
+                >
+                  {!selected || !selected.available
+                    ? 'No rides available'
+                    : requested
+                    ? 'Finding your driver...'
+                    : `Request ${selected.name}`}
                 </button>
               </div>
             </div>

@@ -1282,7 +1282,51 @@ def create_session(r, user, neon):
     )
     return token
 
+def body_dict():
+    data = request.get_json(silent=True)
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            data = None
+    return data if isinstance(data, dict) else {}
 
+
+def driver_only(fn):
+    """
+    1. Requires a valid Bearer session token (via session_required).
+    2. Requires user_type == 'driver'.
+    3. Opens a DB connection and calls fn(conn, uid, *args, **kwargs).
+    """
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if g.session_user.get("user_type") != "driver":
+            return error("Only driver accounts can use this.", 403)
+
+        conn = None
+        try:
+            uid = int(g.session_user["user_id"])
+            conn = db_connect()
+            return fn(conn, uid, *args, **kwargs)
+        except ConfigError as e:
+            log.exception("driver_only: configuration error")
+            if conn:
+                conn.rollback()
+            return error(str(e), 500)
+        except psycopg2.OperationalError:
+            log.exception("driver_only: database connection failed")
+            return error("Could not reach the database right now. Please try again.", 503)
+        except Exception:
+            log.exception("driver_only: unexpected failure")
+            if conn:
+                conn.rollback()
+            return error("Something went wrong. Please try again.", 500)
+        finally:
+            if conn:
+                conn.close()
+
+    # session_required runs first: missing/expired token -> 401 before the driver check
+    return session_required(wrapper)
 def session_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -2031,6 +2075,17 @@ def pricing_quote():
     near_km = min(billable_km, 20.0)
     far_km = max(0.0, billable_km - 20.0)
 
+    supply = {}
+    supply_conn = None
+    try:
+        supply_conn = db_connect()
+        supply = live_supply_by_type(supply_conn, p[0], p[1], NEARBY_RADIUS_KM)
+    except Exception:
+        log.exception("pricing: live driver supply lookup failed")
+    finally:
+        if supply_conn:
+            supply_conn.close()
+
     rides = []
     headline_surge = 0.0
     headline_ratio = 0.0
@@ -2073,13 +2128,18 @@ def pricing_quote():
         gst = subtotal * PRICING_GST_RATE
         total = subtotal + gst
 
-        eta_min = estimate_pickup_eta_min(prod["base_eta"], supply_density, traffic_ratio)
+        dists = supply.get(pid, [])
+        available = bool(dists)
+        eta_min = pickup_eta_from_distance(pid, dists[0], traffic_ratio) if available else None
 
         rides.append(
             {
                 "id": pid,
                 "fare": round(total, 2),
+                "available": available,
                 "pickup_eta_min": eta_min,
+                "nearest_driver_km": round(dists[0], 2) if available else None,
+                "drivers_nearby": len(dists),
                 "surge_multiplier": eff_surge,
                 "upfront_multiplier": upfront_mult,
                 "breakdown": {
@@ -2098,6 +2158,12 @@ def pricing_quote():
         )
     if not rides:
         headline_surge, headline_ratio = 1.0, 1.0
+    live_rides = [x for x in rides if x["available"]]
+    fastest_id = None
+    if len(live_rides) > 1:
+        fastest_id = min(
+            live_rides, key=lambda x: (x["pickup_eta_min"], x["nearest_driver_km"])
+        )["id"]
     reasons = []
     if headline_ratio > 1.15:
         reasons.append("High rider demand relative to nearby drivers")
@@ -2151,6 +2217,7 @@ def pricing_quote():
             else None
         ),
         "rides": rides,
+        "fastest_id": fastest_id,
         "locked": False,
     }
 
@@ -2186,7 +2253,8 @@ def pricing_quote_lookup(quote_id):
         return error("This price has expired. Please search again.", 404)
     return jsonify(data)
 @app.post("/api/driver/heartbeat")
-# @driver_only
+# @session_required
+@driver_only
 def driver_heartbeat(conn, uid):
     data = body_dict()
     c = valid_coords(data.get("lat"), data.get("lng"))
@@ -2243,6 +2311,9 @@ def pricing_quote_confirm(quote_id):
     if not raw:
         return error("This price has expired. Please search again.", 404)
     quote = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    chosen = next((x for x in quote.get("rides", []) if x["id"] == ride_id), None)
+    if not chosen or not chosen.get("available"):
+        return error("No drivers are available for this ride type right now.", 409)
     cell = (quote.get("route") or {}).get("pickup_h3")
     if cell and ride_id:
         record_booking_conversion_cell(r, cell, ride_id)
@@ -3916,43 +3987,6 @@ def onboarding_admin_document(conn, target, doc_type):
 # ---------------------------------------------------------------------------
 # Driver header: profile, rating, online status, notifications, logout
 # ---------------------------------------------------------------------------
-def body_dict():
-    data = request.get_json(silent=True)
-    if isinstance(data, str):
-        try:
-            data = json.loads(data)
-        except ValueError:
-            data = None
-    return data if isinstance(data, dict) else {}
-def driver_only(fn):
-    """Session + driver check, and hands the endpoint a DB connection and the user id."""
-    @wraps(fn)
-    @session_required
-    def wrapper(*args, **kwargs):
-        if g.session_user.get("user_type") != "driver":
-            return error("Only driver accounts can use this.", 403)
-        conn = None
-        try:
-            conn = db_connect()
-            return fn(conn, int(g.session_user["user_id"]), *args, **kwargs)
-        except ConfigError as e:
-            log.exception("driver_only: configuration error")
-            return error(str(e), 500)
-        except psycopg2.OperationalError:
-            log.exception("driver_only: database connection failed")
-            return error("Could not reach the database right now. Please try again.", 503)
-        except Exception:
-            log.exception("driver_only: unexpected failure")
-            if conn:
-                conn.rollback()
-            return error("Something went wrong. Please try again.", 500)
-        finally:
-            if conn:
-                conn.close()
-
-    return wrapper
-
-
 @app.get("/api/driver/header")
 @driver_only
 def driver_header(conn, uid):
@@ -4587,7 +4621,48 @@ def public_driver_id(driver_id):
     key = os.getenv("DRIVER_PUBLIC_ID_KEY") or os.getenv("OTP_SECRET") or "vistaride"
     return hmac.new(key.encode(), str(driver_id).encode(), hashlib.sha256).hexdigest()[:12]
 
+VEHICLE_SPEED_KMH = {
+    "bike": 25.0, "parcel_bike": 25.0, "parcel_scooter": 25.0,
+    "auto": 20.0, "parcel_mini_3w": 20.0,
+}
+DEFAULT_SPEED_KMH = 24.0
+ROAD_FACTOR = 1.3  # straight-line km -> approximate road km
 
+
+def live_supply_by_type(conn, lat, lng, radius_km):
+    """Returns {ride_type: [distance_km, ...]} sorted nearest first, for fresh online drivers."""
+    lat_delta = radius_km / 111.32
+    lng_delta = radius_km / (111.32 * max(math.cos(math.radians(lat)), 0.01))
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ds.lat, ds.lng, COALESCE(dp.ride_type, 'go')
+            FROM driver_state ds
+            LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
+            WHERE ds.status = 'online'
+              AND ds.lat BETWEEN %s AND %s
+              AND ds.lng BETWEEN %s AND %s
+            LIMIT 500
+            """,
+            (lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta),
+        )
+        rows = cur.fetchall()
+    out = {}
+    for dlat, dlng, ride_type in rows:
+        if dlat is None or dlng is None:
+            continue
+        dist = haversine_km(lat, lng, dlat, dlng)
+        if dist <= radius_km:
+            out.setdefault(ride_type, []).append(dist)
+    for v in out.values():
+        v.sort()
+    return out
+
+
+def pickup_eta_from_distance(ride_type, dist_km, traffic_ratio):
+    speed = VEHICLE_SPEED_KMH.get(ride_type, DEFAULT_SPEED_KMH)
+    minutes = (dist_km * ROAD_FACTOR / speed) * 60.0 * max(1.0, min(1.8, traffic_ratio))
+    return max(1, int(math.ceil(minutes)))
 @app.get("/api/drivers/nearby")
 @session_required
 def nearby_drivers():
@@ -4595,6 +4670,7 @@ def nearby_drivers():
     if not c:
         return error("Valid 'lat' and 'lng' are required.")
     lat, lng = c
+    type_filter = (request.args.get("type") or "").strip()
     try:
         radius_km = max(0.5, min(float(request.args.get("radius_km") or NEARBY_RADIUS_KM), 25.0))
     except ValueError:
@@ -4637,6 +4713,8 @@ def nearby_drivers():
         if dlat is None or dlng is None:
             continue
         dist = haversine_km(lat, lng, dlat, dlng)
+        if type_filter and ride_type != type_filter:
+            continue
         if dist <= radius_km:
             found.append((dist, driver_id, dlat, dlng, ride_type))
     found.sort(key=lambda x: x[0])

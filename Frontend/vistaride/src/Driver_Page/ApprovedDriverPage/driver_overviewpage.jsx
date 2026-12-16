@@ -219,7 +219,45 @@ const Driver_overviewpage = () => {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [load])
+const driverStatus = data ? data.driver.status : 'offline'
 
+useEffect(() => {
+  if (driverStatus === 'offline' || !navigator.geolocation) return undefined
+
+  let stopped = false
+
+  const sendHeartbeat = () => {
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        if (stopped) return
+        const { latitude, longitude, heading, speed } = pos.coords
+        try {
+          await call('/api/driver/heartbeat', {
+            method: 'POST',
+            body: {
+              lat: latitude,
+              lng: longitude,
+              heading: Number.isFinite(heading) ? heading : null,
+              speed: Number.isFinite(speed) ? speed : null,
+            },
+          })
+        } catch (e) {
+          console.warn('Heartbeat skipped:', e && e.message ? e.message : e)
+        }
+      },
+      (err) => console.warn('Heartbeat location error:', err.message),
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+    )
+  }
+
+  sendHeartbeat()
+  const id = setInterval(sendHeartbeat, 15000)
+
+  return () => {
+    stopped = true
+    clearInterval(id)
+  }
+}, [driverStatus])
   useEffect(() => {
     if (!toast) return undefined
     const t = setTimeout(() => setToast(''), 4000)
