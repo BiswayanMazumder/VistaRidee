@@ -1007,3 +1007,12 @@
     color: #777;
     cursor: not-allowed;
 }
+.vr-nocars {
+    margin: 0 0 12px 0;
+    padding: 12px 14px;
+    background: #fdecea;
+    color: #b00020;
+    border-radius: 10px;
+    font-size: 15px;
+    font-weight: 500;
+}

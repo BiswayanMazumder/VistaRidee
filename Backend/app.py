@@ -4663,6 +4663,57 @@ def pickup_eta_from_distance(ride_type, dist_km, traffic_ratio):
     speed = VEHICLE_SPEED_KMH.get(ride_type, DEFAULT_SPEED_KMH)
     minutes = (dist_km * ROAD_FACTOR / speed) * 60.0 * max(1.0, min(1.8, traffic_ratio))
     return max(1, int(math.ceil(minutes)))
+@app.get("/api/rides/availability")
+@session_required
+def rides_availability():
+    c = valid_coords(request.args.get("lat"), request.args.get("lng"))
+    if not c:
+        return error("Valid 'lat' and 'lng' are required.")
+    try:
+        traffic_ratio = float(request.args.get("traffic_ratio") or 1.0)
+    except ValueError:
+        traffic_ratio = 1.0
+    traffic_ratio = max(1.0, min(traffic_ratio, 4.0))
+
+    conn = None
+    try:
+        conn = db_connect()
+        supply = live_supply_by_type(conn, c[0], c[1], NEARBY_RADIUS_KM)
+    except ConfigError as e:
+        return error(str(e), 500)
+    except psycopg2.OperationalError:
+        log.exception("availability: database connection failed")
+        return error("Could not reach the database right now.", 503)
+    except Exception:
+        log.exception("availability: unexpected failure")
+        return error("Could not load availability.", 500)
+    finally:
+        if conn:
+            conn.close()
+
+    rides = []
+    for prod in get_pricing_products():
+        pid = prod["id"]
+        dists = supply.get(pid, [])
+        available = bool(dists)
+        rides.append(
+            {
+                "id": pid,
+                "available": available,
+                "pickup_eta_min": pickup_eta_from_distance(pid, dists[0], traffic_ratio) if available else None,
+                "nearest_driver_km": round(dists[0], 2) if available else None,
+                "drivers_nearby": len(dists),
+            }
+        )
+
+    live = [x for x in rides if x["available"]]
+    fastest_id = None
+    if len(live) > 1:
+        fastest_id = min(live, key=lambda x: (x["pickup_eta_min"], x["nearest_driver_km"]))["id"]
+
+    resp = jsonify({"ok": True, "rides": rides, "fastest_id": fastest_id})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 @app.get("/api/drivers/nearby")
 @session_required
 def nearby_drivers():

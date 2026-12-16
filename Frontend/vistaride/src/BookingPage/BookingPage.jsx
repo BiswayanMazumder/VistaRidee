@@ -17,6 +17,7 @@ const RIDE_TYPES = [
 const BIAS_RADIUS = 30000
 const API_BASE = API_BASE_URL
 const DRIVER_POLL_MS = 5000
+const AVAIL_POLL_MS = 3000
 const CDN = 'https://d1a3f4spazzrp4.cloudfront.net/car-types/'
 
 const DRIVER_ICONS = {
@@ -397,6 +398,9 @@ const BookingPage = () => {
   const [userLoc, setUserLoc] = useState(null)
   const [profile, setProfile] = useState(null)
   const [rideTypes, setRideTypes] = useState([])
+    const [noCars, setNoCars] = useState(false)
+  const selectedIdRef = useRef(null)
+  const requestedRef = useRef(false)
 
   const hasRides = rides.length > 0
   const center = pickup ? { lat: pickup.lat, lng: pickup.lng } : userLoc
@@ -405,7 +409,10 @@ const BookingPage = () => {
   useEffect(() => {
     centerRef.current = center
   })
-
+  useEffect(() => {
+    selectedIdRef.current = selectedId
+    requestedRef.current = requested
+  })
   useEffect(() => {
     if (!getSession()) {
       setProfile('none')
@@ -581,7 +588,79 @@ const BookingPage = () => {
   }, [])
 
   const driverType = hasRides ? selectedId : ''
+  const applyAvailability = useCallback((data) => {
+    const live = data.rides || []
+    const byId = new Map(live.map((r) => [r.id, r]))
+    const now = new Date()
 
+    setRides((prev) =>
+      prev.map((ride) => {
+        const q = byId.get(ride.id)
+        if (!q) return ride
+        const available = q.available && q.pickup_eta_min != null
+        return {
+          ...ride,
+          available,
+          pickupEta: q.pickup_eta_min,
+          nearestKm: q.nearest_driver_km,
+          driversNearby: q.drivers_nearby || 0,
+          fastest: data.fastest_id === ride.id,
+          arrival: available ? new Date(now.getTime() + q.pickup_eta_min * 60000) : null,
+        }
+      })
+    )
+
+    const sel = byId.get(selectedIdRef.current)
+    if (!(sel && sel.available)) {
+      if (requestedRef.current) {
+        requestedRef.current = false
+        setRequested(false)
+        setNoCars(true)
+      }
+      const next = live.find((r) => r.available)
+      setSelectedId(next ? next.id : null)
+    }
+  }, [])
+
+  const availUrl = pickup
+    ? '/api/rides/availability?lat=' + pickup.lat + '&lng=' + pickup.lng +
+      '&traffic_ratio=' + (route ? route.trafficRatio : 1)
+    : ''
+
+  useEffect(() => {
+    if (profile !== 'rider' || !hasRides || !availUrl) return undefined
+    let cancelled = false
+    let timer = null
+
+    const tick = async () => {
+      try {
+        const data = await apiGet(availUrl)
+        if (!cancelled) applyAvailability(data)
+      } catch (e) {
+        console.error('Availability error:', e)
+      }
+      if (!cancelled) timer = setTimeout(tick, AVAIL_POLL_MS)
+    }
+
+    tick()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [profile, hasRides, availUrl, applyAvailability])
+
+  const handleRequest = async () => {
+    if (!selected || !selected.available || !availUrl) return
+    setNoCars(false)
+    requestedRef.current = true
+    setRequested(true)
+    try {
+      const data = await apiGet(availUrl)
+      applyAvailability(data)
+    } catch (e) {
+      console.error('Availability error:', e)
+    }
+  }
   useEffect(() => {
     if (profile !== 'rider' || !mapReady || !centerKey || (hasRides && !driverType)) {
       clearDrivers()
@@ -669,6 +748,7 @@ const BookingPage = () => {
     setRides([])
     setRoute(null)
     setRequested(false)
+    setNoCars(false)
     clearRoute()
   }
 
@@ -716,6 +796,7 @@ const BookingPage = () => {
   const handleSearch = async () => {
     setError('')
     setRequested(false)
+    setNoCars(false)
     if (!pickup || !drop) {
       setError('Select both pickup and dropoff from the suggestions')
       return
@@ -772,6 +853,7 @@ const BookingPage = () => {
       setRoute({
         distanceKm: quote.route.distance_km,
         durationMin: Math.round(quote.route.traffic_duration_min),
+        trafficRatio: trafficSeconds / freeSeconds,
         surge: quote.surge.multiplier,
         reasons: quote.surge.reasons || [],
         quoteId: quote.quote_id,
@@ -932,12 +1014,12 @@ const BookingPage = () => {
               <div className="vr-handle" />
               <h1 className="vr-rides-title">Choose a ride</h1>
               <Chips />
-              <div className="vr-rides-sub">
-                {route.distanceKm.toFixed(1)} km · {route.durationMin} min
-                {route.surge > 1 && (
-                  <span className="vr-surge"> · {route.reasons.length ? route.reasons.join(', ') : 'Fares higher than usual'}: Fares higher than usual</span>
-                )}
-              </div>
+              {noCars && (
+                <div className="vr-nocars" role="alert">
+                  No cars available right now.
+                  {rides.some((r) => r.available) ? ' Choose another ride type to continue.' : ' Please try again in a moment.'}
+                </div>
+              )}
               <div className="vr-rides-list">
                 {rides.map((ride, i) => {
                   const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
@@ -955,6 +1037,7 @@ const BookingPage = () => {
                           if (!ride.available) return
                           setSelectedId(ride.id)
                           setRequested(false)
+                          setNoCars(false)
                         }}
                       >
                         <div className="vr-ride-icon">
@@ -996,9 +1079,7 @@ const BookingPage = () => {
                 <button
                   className="vr-request"
                   disabled={!selected || !selected.available}
-                  onClick={() => {
-                    if (selected && selected.available) setRequested(true)
-                  }}
+                  onClick={handleRequest}
                 >
                   {!selected || !selected.available
                     ? 'No rides available'
