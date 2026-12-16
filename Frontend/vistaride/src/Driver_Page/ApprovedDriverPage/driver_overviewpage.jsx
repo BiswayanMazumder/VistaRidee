@@ -7,6 +7,69 @@ import DriverTripFlow from './DriverTripFlow'
 
 const call = (path, options) => apiRequest(path, options)
 
+/* ================= A. TRIP RINGTONE (NEW) ================= */
+
+// !!! EDIT THIS: CSS selector of the trip-offer popup rendered by DriverTripFlow !!!
+// Example: '.dtf-offer'  (find it with right-click > Inspect while an offer is showing)
+const OFFER_SELECTOR =
+  '[data-trip-offer], [class*="trip-offer"], [class*="offer-card"], [class*="incoming"]'
+
+const SOUND_URL =
+  'https://bvwmneprvqi5ertr.public.blob.vercel-storage.com/Amazon%20oncall%20paging%20sound%20-%20%E2%80%9CCrazy%E2%80%9D%20%F0%9F%98%A2.mp3'
+
+let ringAudio = null
+let ringUnlocked = false
+let ringing = false
+
+const getRingAudio = () => {
+  if (!ringAudio && typeof Audio !== 'undefined') {
+    ringAudio = new Audio(SOUND_URL)
+    ringAudio.loop = true // keeps ringing until stopped
+    ringAudio.preload = 'auto'
+  }
+  return ringAudio
+}
+
+// Must be called from a real tap/click so the browser allows sound later
+const unlockTripRingtone = () => {
+  const a = getRingAudio()
+  if (!a || ringUnlocked) return
+  a.muted = true
+  const p = a.play()
+  if (p && p.then) {
+    p.then(() => {
+      ringUnlocked = true
+      if (!ringing) {
+        a.pause()
+        a.currentTime = 0
+      }
+      a.muted = false
+    }).catch(() => {
+      a.muted = false
+    })
+  }
+}
+
+const startTripRingtone = () => {
+  if (ringing) return
+  const a = getRingAudio()
+  if (!a) return
+  ringing = true
+  a.muted = false
+  a.currentTime = 0
+  const p = a.play()
+  if (p && p.catch) p.catch(() => {})
+}
+
+const stopTripRingtone = () => {
+  ringing = false
+  if (!ringAudio) return
+  ringAudio.pause()
+  ringAudio.currentTime = 0
+}
+
+/* ========================================================== */
+
 const NAV = [
   { key: 'overview', label: 'Overview', icon: 'home', path: '/driver/overview' },
   { key: 'earnings', label: 'Earnings & Statements', icon: 'receipt', path: '/driver/earnings' },
@@ -220,45 +283,81 @@ const Driver_overviewpage = () => {
       document.removeEventListener('visibilitychange', onVisible)
     }
   }, [load])
-const driverStatus = data ? data.driver.status : 'offline'
+  const driverStatus = data ? data.driver.status : 'offline'
 
-useEffect(() => {
-  if (driverStatus === 'offline' || !navigator.geolocation) return undefined
+  useEffect(() => {
+    if (driverStatus === 'offline' || !navigator.geolocation) return undefined
 
-  let stopped = false
+    let stopped = false
 
-  const sendHeartbeat = () => {
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        if (stopped) return
-        const { latitude, longitude, heading, speed } = pos.coords
-        try {
-          await call('/api/driver/heartbeat', {
-            method: 'POST',
-            body: {
-              lat: latitude,
-              lng: longitude,
-              heading: Number.isFinite(heading) ? heading : null,
-              speed: Number.isFinite(speed) ? speed : null,
-            },
-          })
-        } catch (e) {
-          console.warn('Heartbeat skipped:', e && e.message ? e.message : e)
-        }
-      },
-      (err) => console.warn('Heartbeat location error:', err.message),
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
-    )
-  }
+    const sendHeartbeat = () => {
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          if (stopped) return
+          const { latitude, longitude, heading, speed } = pos.coords
+          try {
+            await call('/api/driver/heartbeat', {
+              method: 'POST',
+              body: {
+                lat: latitude,
+                lng: longitude,
+                heading: Number.isFinite(heading) ? heading : null,
+                speed: Number.isFinite(speed) ? speed : null,
+              },
+            })
+          } catch (e) {
+            console.warn('Heartbeat skipped:', e && e.message ? e.message : e)
+          }
+        },
+        (err) => console.warn('Heartbeat location error:', err.message),
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+      )
+    }
 
-  sendHeartbeat()
-  const id = setInterval(sendHeartbeat, 15000)
+    sendHeartbeat()
+    const id = setInterval(sendHeartbeat, 15000)
 
-  return () => {
-    stopped = true
-    clearInterval(id)
-  }
-}, [driverStatus])
+    return () => {
+      stopped = true
+      clearInterval(id)
+    }
+  }, [driverStatus])
+
+  /* ================= B. RING WHILE TRIP OFFER IS ON SCREEN (NEW) ================= */
+  useEffect(() => {
+    // Fallback unlock: first tap anywhere (covers page reload while already online)
+    const unlock = () => unlockTripRingtone()
+    document.addEventListener('pointerdown', unlock, { once: true })
+
+    if (driverStatus === 'offline') {
+      stopTripRingtone()
+      return () => document.removeEventListener('pointerdown', unlock)
+    }
+
+    // Ring while the offer popup exists in the page, stop when it is gone
+    // (accepted, rejected, auto-rejected/timed out all remove it)
+    const check = () => {
+      if (document.querySelector(OFFER_SELECTOR)) startTripRingtone()
+      else stopTripRingtone()
+    }
+
+    check()
+    const observer = new MutationObserver(check)
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden'],
+    })
+
+    return () => {
+      observer.disconnect()
+      document.removeEventListener('pointerdown', unlock)
+      stopTripRingtone()
+    }
+  }, [driverStatus])
+  /* =============================================================================== */
+
   useEffect(() => {
     if (!toast) return undefined
     const t = setTimeout(() => setToast(''), 4000)
@@ -292,6 +391,7 @@ useEffect(() => {
   }
 
   const toggleOnline = async () => {
+    unlockTripRingtone() // C. NEW: must stay before any await (counts as the user's tap)
     if (!data || toggling) return
     const goOnline = data.driver.status === 'offline'
     setToggling(true)
@@ -601,7 +701,7 @@ useEffect(() => {
                         </tbody>
                       </table>
                     )}
-                    <button type="button" className="dov-viewall" 
+                    <button type="button" className="dov-viewall"
                     // onClick={() => navigate('/driver/trips')}
                     >
                       View All {data.earnings.trips} Trips <Icon name="arrow" size={16} />
@@ -699,7 +799,7 @@ useEffect(() => {
           )}
         </main>
       </div>
-            {data && data.driver.can_go_online && (
+      {data && data.driver.can_go_online && (
         <DriverTripFlow
           online={data.driver.status !== 'offline'}
           acceptancePct={data.rating.acceptance_pct}

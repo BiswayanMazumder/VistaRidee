@@ -338,8 +338,9 @@ SELECT u.id AS driver_id,
   (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'accepted')
           / NULLIF(COUNT(*) FILTER (WHERE status <> 'pending'), 0), 1)
      FROM trip_offers WHERE driver_id = u.id) AS acceptance_pct,
-  (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE cancelled_by = 'driver') / NULLIF(COUNT(*), 0), 1)
-     FROM trips WHERE driver_id = u.id) AS cancellation_pct,
+  (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE driver_cancelled_at IS NOT NULL)
+          / NULLIF(COUNT(*) FILTER (WHERE status = 'accepted' OR driver_cancelled_at IS NOT NULL), 0), 1)
+     FROM trip_offers WHERE driver_id = u.id) AS cancellation_pct,
   (SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger WHERE driver_id = u.id) AS balance
 FROM app_users u
 WHERE u.user_type = 'driver';
@@ -4961,11 +4962,21 @@ def driver_vehicle_id(cur, uid):
     return row[0] if row else None
 
 
+RIDER_CANCEL_FREE_SEC = int(os.getenv("RIDER_CANCEL_FREE_SEC") or "120")
+RIDER_CANCEL_FEE = float(os.getenv("RIDER_CANCEL_FEE") or "30")
+RIDER_TIP_MAX = 500.0
+TRIP_COMPLIMENTS = (
+    "Clean car", "Safe driving", "Polite conversation",
+    "Great route", "On-time arrival", "Helpful driver",
+)
+
+
 def matched_driver_card(cur, trip):
     cur.execute(
         """
         SELECT COALESCE(NULLIF(p.full_name, ''), u.username), dv.make_model, dv.license_plate,
-               st.rating, ds.lat, ds.lng
+               st.rating, p.phone, p.avatar_url, ds.lat, ds.lng,
+               (SELECT COUNT(*) FROM trips x WHERE x.driver_id = u.id AND x.status = 'completed')
         FROM app_users u
         LEFT JOIN driver_profile p ON p.user_id = u.id
         LEFT JOIN driver_vehicles dv ON dv.id = %s
@@ -4978,20 +4989,66 @@ def matched_driver_card(cur, trip):
     row = cur.fetchone()
     if not row:
         return None
-    name, vehicle, plate, rating, dlat, dlng = row
-    eta = None
+    name, vehicle, plate, rating, phone, avatar, dlat, dlng, trips_done = row
+    eta, dist = None, None
     if dlat is not None and dlng is not None:
-        eta = pickup_eta_from_distance(
-            trip["ride_type"], haversine_km(trip["pickup_lat"], trip["pickup_lng"], dlat, dlng), 1.0
-        )
+        dist = haversine_km(trip["pickup_lat"], trip["pickup_lng"], dlat, dlng)
+        eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
     return {
         "name": name or "Your driver",
         "vehicle": vehicle or "",
         "plate": plate or "",
         "rating": float(rating) if rating is not None else None,
+        "trips": int(trips_done or 0),
+        "phone": phone or "",
+        "avatar_url": avatar or "",
         "eta_min": eta,
+        "distance_km": round(dist, 2) if dist is not None else None,
         "lat": dlat,
         "lng": dlng,
+    }
+
+
+def cancel_policy(cur, trip):
+    """What it would cost the rider to cancel right now."""
+    if not trip.get("driver_id"):
+        return {"fee": 0.0, "free_seconds_left": 0}
+    cur.execute("SELECT EXTRACT(EPOCH FROM (NOW() - accepted_at)) FROM trips WHERE id = %s", (trip["id"],))
+    since = float(cur.fetchone()[0] or 0)
+    free_left = max(0, int(RIDER_CANCEL_FREE_SEC - since)) if trip["status"] == "accepted" else 0
+    return {"fee": 0.0 if free_left > 0 else RIDER_CANCEL_FEE, "free_seconds_left": free_left}
+
+
+def trip_details(cur, trip):
+    cur.execute(
+        """
+        SELECT pickup_address, pickup_lat, pickup_lng, drop_address, drop_lat, drop_lng,
+               distance_km, duration_min, rider_total, tip, started_at, completed_at,
+               base_fare, distance_time_fare, surge_amount, toll, service_fee, cancellation_fee,
+               EXISTS (SELECT 1 FROM trip_ratings r WHERE r.trip_id = trips.id AND r.rater_id = trips.rider_id)
+        FROM trips WHERE id = %s
+        """,
+        (trip["id"],),
+    )
+    r = cur.fetchone()
+    total = float(r[8] or 0)
+    known = sum(float(x or 0) for x in (r[12], r[13], r[14], r[15], r[16]))
+    return {
+        "pickup": {"address": r[0], "lat": r[1], "lng": r[2]},
+        "drop": {"address": r[3], "lat": r[4], "lng": r[5]},
+        "distance_km": money(r[6]),
+        "duration_min": money(r[7]),
+        "fare": money(r[8]),
+        "tip": money(r[9]),
+        "started_at": r[10].isoformat() if r[10] else None,
+        "completed_at": r[11].isoformat() if r[11] else None,
+        "breakdown": {
+            "base": money(r[12]), "distance_time": money(r[13]), "surge": money(r[14]),
+            "toll": money(r[15]), "booking_fee": money(r[16]),
+            "taxes": round(max(0.0, total - known), 2),
+        },
+        "cancellation_fee": money(r[17]),
+        "rated": bool(r[18]),
     }
 
 
@@ -5092,9 +5149,17 @@ def ride_request_status(conn, uid, trip_code):
         elif trip["status"] == "cancelled":
             payload = {"ok": True, "status": "cancelled",
                        "reason": "no_drivers" if trip["cancelled_by"] == "system" else trip["cancelled_by"]}
-        elif trip["status"] in ("accepted", "arrived"):
-            payload = {"ok": True, "status": trip["status"],
-                       "driver": matched_driver_card(cur, trip), "otp": trip["start_otp"]}
+        elif trip["status"] in ("accepted", "arrived", "in_progress"):
+            early = trip["status"] in ("accepted", "arrived")
+            payload = {
+                "ok": True,
+                "status": trip["status"],
+                "driver": matched_driver_card(cur, trip),
+                "trip": trip_details(cur, trip),
+                "otp": trip["start_otp"] if early else None,
+            }
+            if early:
+                payload["cancel"] = cancel_policy(cur, trip)
         else:
             payload = {"ok": True, "status": trip["status"]}
     conn.commit()
@@ -5106,24 +5171,128 @@ def ride_request_status(conn, uid, trip_code):
 @app.post("/api/rides/request/<trip_code>/cancel")
 @rider_db
 def ride_request_cancel(conn, uid, trip_code):
+    fee = 0.0
+    had_driver = None
+    pos = ride_type = None
     with conn.cursor() as cur:
         trip = lock_trip(cur, trip_code)
         if not trip or trip["rider_id"] != uid:
             return error("Ride not found.", 404)
         if trip["status"] == "cancelled":
-            return jsonify({"ok": True, "status": "cancelled"})
-        if trip["status"] not in ("requested", "accepted"):
+            return jsonify({"ok": True, "status": "cancelled", "fee": 0})
+        if trip["status"] not in ("requested", "accepted", "arrived"):
             return error("This ride can no longer be cancelled.", 409)
         had_driver = trip["driver_id"]
+        if had_driver:
+            fee = cancel_policy(cur, trip)["fee"]
         cancel_trip_rows(cur, trip, "rider")
-        if had_driver:  # free the driver again
+        if had_driver:
+            if fee > 0:
+                cur.execute("UPDATE trips SET cancellation_fee = %s WHERE id = %s", (fee, trip["id"]))
+                cur.execute(
+                    "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
+                    "VALUES (%s, 'adjustment', %s, %s) ON CONFLICT DO NOTHING",
+                    (had_driver, fee, trip["id"]),
+                )
+            pos, ride_type = _free_driver(cur, had_driver)
+    conn.commit()
+    if had_driver:
+        invalidate_driver_overview(had_driver)
+        _supply_back_online(had_driver, pos, ride_type)
+    return jsonify({"ok": True, "status": "cancelled", "fee": fee})
+
+
+@app.get("/api/rides/active")
+@rider_db
+def ride_active(conn, uid):
+    """Lets the app resume after a refresh: the live trip, or a finished trip still waiting for a rating."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT trip_code, status FROM trips WHERE rider_id = %s AND status = ANY(%s) "
+            "ORDER BY requested_at DESC LIMIT 1",
+            (uid, list(ACTIVE_TRIP_STATUSES)),
+        )
+        row = cur.fetchone()
+        if not row:
             cur.execute(
-                "UPDATE driver_state SET status = 'online', updated_at = NOW() "
-                "WHERE driver_id = %s AND status = 'on_trip'",
-                (had_driver,),
+                """
+                SELECT t.trip_code, t.status FROM trips t
+                WHERE t.rider_id = %s AND t.status = 'completed'
+                  AND t.completed_at > NOW() - INTERVAL '1 hour'
+                  AND NOT EXISTS (SELECT 1 FROM trip_ratings r WHERE r.trip_id = t.id AND r.rater_id = t.rider_id)
+                ORDER BY t.completed_at DESC LIMIT 1
+                """,
+                (uid,),
+            )
+            row = cur.fetchone()
+    resp = jsonify({"ok": True, "trip_code": row[0] if row else None, "status": row[1] if row else None})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/rides/request/<trip_code>/summary")
+@rider_db
+def ride_request_summary(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        if trip["status"] != "completed":
+            return error("This ride has not finished yet.", 409)
+        details = trip_details(cur, trip)
+        card = matched_driver_card(cur, trip) or {}
+    conn.commit()
+    for k in ("lat", "lng", "phone", "eta_min", "distance_km"):
+        card.pop(k, None)
+    resp = jsonify({"ok": True, "trip": {**details, "code": trip_code}, "driver": card})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/rides/request/<trip_code>/rate")
+@rider_db
+def ride_request_rate(conn, uid, trip_code):
+    data = body_dict()
+    try:
+        stars = int(data.get("stars"))
+    except (TypeError, ValueError):
+        return error("Choose a star rating.")
+    if not 1 <= stars <= 5:
+        return error("Choose a star rating from 1 to 5.")
+    comment = " ".join(str(data.get("comment") or "").split())[:500] or None
+    raw = data.get("compliments")
+    compliments = [c for c in raw if c in TRIP_COMPLIMENTS][:6] if isinstance(raw, list) else []
+    try:
+        tip = round(float(data.get("tip") or 0), 2)
+    except (TypeError, ValueError):
+        return error("Enter a valid tip.")
+    if not math.isfinite(tip) or tip < 0 or tip > RIDER_TIP_MAX:
+        return error(f"Tip must be between ₹0 and ₹{RIDER_TIP_MAX:.0f}.")
+
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        if trip["status"] != "completed" or not trip["driver_id"]:
+            return error("You can rate a ride once it is completed.", 409)
+        cur.execute("SELECT 1 FROM trip_ratings WHERE trip_id = %s AND rater_id = %s", (trip["id"], uid))
+        if cur.fetchone():
+            return error("You have already rated this ride.", 409)
+        cur.execute(
+            "INSERT INTO trip_ratings (trip_id, rater_id, ratee_id, stars, comment, compliments) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (trip["id"], uid, trip["driver_id"], stars, comment, compliments or None),
+        )
+        if tip > 0:
+            cur.execute("UPDATE trips SET tip = tip + %s WHERE id = %s", (tip, trip["id"]))
+            cur.execute(
+                "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
+                "VALUES (%s, 'tip', %s, %s) ON CONFLICT DO NOTHING",
+                (trip["driver_id"], tip, trip["id"]),
             )
     conn.commit()
-    return jsonify({"ok": True, "status": "cancelled"})
+    invalidate_driver_overview(trip["driver_id"])
+    return jsonify({"ok": True, "tip": tip})
 
 
 # ------------------------- driver endpoints -------------------------

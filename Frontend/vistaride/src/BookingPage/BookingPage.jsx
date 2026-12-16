@@ -435,6 +435,24 @@ const BookingPage = () => {
   const navigate = useNavigate()
 
   useEffect(() => {
+    if (profile !== 'rider') return undefined
+    let cancelled = false
+    apiGet('/api/rides/active')
+      .then((d) => {
+        if (cancelled || !d.trip_code) return
+        if (d.status === 'completed') {
+          navigate('/go/trip/complete?code=' + d.trip_code, { replace: true })
+        } else if (['accepted', 'arrived', 'in_progress'].includes(d.status)) {
+          navigate('/go/trip/live?code=' + d.trip_code, { replace: true })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [profile, navigate])
+
+  useEffect(() => {
     document.title = 'Request a ride with Vistaride'
   }, [])
 
@@ -694,8 +712,8 @@ const BookingPage = () => {
       try {
         const data = await apiGet('/api/rides/request/' + tripCode + '/status')
         if (cancelled) return
-        if (data.status === 'accepted') {
-          setMatched(data.driver || {})
+        if (data.status === 'accepted' || data.status === 'arrived') {
+          navigate('/go/trip/live?code=' + tripCode)
           return
         }
         if (data.status === 'cancelled') {
@@ -716,7 +734,7 @@ const BookingPage = () => {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [tripCode, matched])
+  }, [tripCode, matched, navigate])
   useEffect(() => {
     if (profile !== 'rider' || !mapReady || !centerKey || (hasRides && !driverType)) {
       clearDrivers()
@@ -1194,4 +1212,5 @@ const BookingPage = () => {
   )
 }
 
+export { loadMaps }
 export default BookingPage
