@@ -1016,3 +1016,24 @@
     font-size: 15px;
     font-weight: 500;
 }
+.vr-locked { pointer-events: none; opacity: 0.6; }
+.vr-ride-locked { pointer-events: none; opacity: 0.4; }
+.vr-cancel {
+  margin-left: 8px;
+  padding: 0 18px;
+  height: 48px;
+  border: none;
+  border-radius: 8px;
+  background: #eeeeee;
+  color: #000;
+  font-weight: 600;
+  cursor: pointer;
+}
+.vr-cancel:disabled { opacity: 0.5; cursor: not-allowed; }
+.vr-matched {
+  margin: 8px 16px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f6f6f6;
+  font-size: 14px;
+}

@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import Driverpageheader from './driverpageheader'
 import './driver_page.css'
 import { apiRequest } from '../../Components/StateTransfer'
+import DriverTripFlow from './DriverTripFlow'
 
 const call = (path, options) => apiRequest(path, options)
 
@@ -698,6 +699,14 @@ useEffect(() => {
           )}
         </main>
       </div>
+            {data && data.driver.can_go_online && (
+        <DriverTripFlow
+          online={data.driver.status !== 'offline'}
+          acceptancePct={data.rating.acceptance_pct}
+          onChange={() => load(true)}
+          onNotice={setToast}
+        />
+      )}
       {toast && (
         <div className="dov-toast" role="status">
           {toast}

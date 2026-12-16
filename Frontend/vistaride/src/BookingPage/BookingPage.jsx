@@ -18,6 +18,7 @@ const BIAS_RADIUS = 30000
 const API_BASE = API_BASE_URL
 const DRIVER_POLL_MS = 5000
 const AVAIL_POLL_MS = 3000
+const TRIP_POLL_MS = 2500
 const CDN = 'https://d1a3f4spazzrp4.cloudfront.net/car-types/'
 
 const DRIVER_ICONS = {
@@ -399,6 +400,9 @@ const BookingPage = () => {
   const [profile, setProfile] = useState(null)
   const [rideTypes, setRideTypes] = useState([])
     const [noCars, setNoCars] = useState(false)
+      const [tripCode, setTripCode] = useState(null)
+  const [matched, setMatched] = useState(null)
+  const [requestError, setRequestError] = useState('')
   const selectedIdRef = useRef(null)
   const requestedRef = useRef(false)
 
@@ -610,13 +614,9 @@ const BookingPage = () => {
       })
     )
 
+    if (requestedRef.current) return
     const sel = byId.get(selectedIdRef.current)
     if (!(sel && sel.available)) {
-      if (requestedRef.current) {
-        requestedRef.current = false
-        setRequested(false)
-        setNoCars(true)
-      }
       const next = live.find((r) => r.available)
       setSelectedId(next ? next.id : null)
     }
@@ -650,17 +650,73 @@ const BookingPage = () => {
   }, [profile, hasRides, availUrl, applyAvailability])
 
   const handleRequest = async () => {
-    if (!selected || !selected.available || !availUrl) return
+    if (!selected || !selected.available || !route || requestedRef.current) return
     setNoCars(false)
+    setRequestError('')
     requestedRef.current = true
     setRequested(true)
     try {
-      const data = await apiGet(availUrl)
-      applyAvailability(data)
+      const data = await apiPost('/api/rides/request', {
+        quote_id: route.quoteId,
+        ride_id: selected.id,
+        pickup: { lat: pickup.lat, lng: pickup.lng, address: pickup.address },
+        drop: { lat: drop.lat, lng: drop.lng, address: drop.address },
+      })
+      setTripCode(data.trip_code)
     } catch (e) {
-      console.error('Availability error:', e)
+      requestedRef.current = false
+      setRequested(false)
+      setRequestError(e && e.message ? e.message : 'Could not request a ride')
     }
   }
+
+  const handleCancel = async () => {
+    const code = tripCode
+    requestedRef.current = false
+    setRequested(false)
+    setMatched(null)
+    setTripCode(null)
+    setRequestError('')
+    if (!code) return
+    try {
+      await apiPost('/api/rides/request/' + code + '/cancel', {})
+    } catch (e) {
+      console.error('Cancel error:', e)
+    }
+  }
+
+  useEffect(() => {
+    if (!tripCode || matched) return undefined
+    let cancelled = false
+    let timer = null
+
+    const tick = async () => {
+      try {
+        const data = await apiGet('/api/rides/request/' + tripCode + '/status')
+        if (cancelled) return
+        if (data.status === 'accepted') {
+          setMatched(data.driver || {})
+          return
+        }
+        if (data.status === 'cancelled') {
+          requestedRef.current = false
+          setRequested(false)
+          setTripCode(null)
+          if (data.reason === 'no_drivers') setNoCars(true)
+          return
+        }
+      } catch (e) {
+        console.error('Trip status error:', e)
+      }
+      if (!cancelled) timer = setTimeout(tick, TRIP_POLL_MS)
+    }
+
+    tick()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [tripCode, matched])
   useEffect(() => {
     if (profile !== 'rider' || !mapReady || !centerKey || (hasRides && !driverType)) {
       clearDrivers()
@@ -745,6 +801,7 @@ const BookingPage = () => {
   }
 
   const backFromRides = () => {
+    if (requestedRef.current) return
     setRides([])
     setRoute(null)
     setRequested(false)
@@ -794,6 +851,7 @@ const BookingPage = () => {
   }
 
   const handleSearch = async () => {
+    if (requestedRef.current) return
     setError('')
     setRequested(false)
     setNoCars(false)
@@ -971,7 +1029,7 @@ const BookingPage = () => {
       <div>
         <BookingPageHeader />
         <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
-          <div className="vr-panel">
+          <div className={'vr-panel' + (requested ? ' vr-locked' : '')}>
             <div className="vr-mobile-top">
               <button onClick={() => window.history.back()} aria-label="Back">
                 <BackArrow />
@@ -1020,6 +1078,9 @@ const BookingPage = () => {
                   {rides.some((r) => r.available) ? ' Choose another ride type to continue.' : ' Please try again in a moment.'}
                 </div>
               )}
+                            {requestError && (
+                <div className="vr-nocars" role="alert">{requestError}</div>
+              )}
               <div className="vr-rides-list">
                 {rides.map((ride, i) => {
                   const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
@@ -1030,11 +1091,12 @@ const BookingPage = () => {
                         className={
                           'vr-ride' +
                           (ride.id === selectedId ? ' vr-ride-active' : '') +
-                          (ride.available ? '' : ' vr-ride-disabled')
+                          (ride.available ? '' : ' vr-ride-disabled') +
+                          (requested && ride.id !== selectedId ? ' vr-ride-locked' : '')
                         }
                         aria-disabled={!ride.available}
                         onClick={() => {
-                          if (!ride.available) return
+                          if (!ride.available || requested) return
                           setSelectedId(ride.id)
                           setRequested(false)
                           setNoCars(false)
@@ -1068,6 +1130,16 @@ const BookingPage = () => {
                   )
                 })}
               </div>
+                            {matched && (
+                <div className="vr-matched">
+                  <strong>{matched.name || 'Your driver'}</strong>
+                  {matched.rating != null && ' · ★ ' + matched.rating.toFixed(1)}
+                  <div>
+                    {[matched.vehicle, matched.plate].filter(Boolean).join(' · ')}
+                    {matched.eta_min != null && ' · arrives in ' + matched.eta_min + ' min'}
+                  </div>
+                </div>
+              )}
               <div className="vr-requestbar">
                 <div className="vr-pay">
                   <span className="vr-pay-icon">💵</span>
@@ -1078,15 +1150,26 @@ const BookingPage = () => {
                 </div>
                 <button
                   className="vr-request"
-                  disabled={!selected || !selected.available}
+                  disabled={!selected || !selected.available || requested}
                   onClick={handleRequest}
                 >
                   {!selected || !selected.available
                     ? 'No rides available'
+                    : matched
+                    ? 'Driver on the way'
                     : requested
                     ? 'Finding your driver...'
                     : `Request ${selected.name}`}
                 </button>
+                {requested && (
+                  <button
+                    className="vr-cancel"
+                    onClick={handleCancel}
+                    disabled={!tripCode}
+                  >
+                    {matched ? 'Cancel ride' : 'Cancel'}
+                  </button>
+                )}
               </div>
             </div>
           )}

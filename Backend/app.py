@@ -178,6 +178,8 @@ CREATE TABLE IF NOT EXISTS trips (
 );
 CREATE INDEX IF NOT EXISTS idx_trips_driver ON trips (driver_id, requested_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trips_rider ON trips (rider_id, requested_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_one_active_trip_rider ON trips (rider_id)
+    WHERE status IN ('requested','accepted','arrived','in_progress');
 
 CREATE TABLE IF NOT EXISTS trip_offers (
     id BIGSERIAL PRIMARY KEY,
@@ -4782,6 +4784,648 @@ def nearby_drivers():
     resp = jsonify({"ok": True, "drivers": drivers})
     resp.headers["Cache-Control"] = "no-store"
     return resp
+# ===========================================================================
+# H3 RIDE DISPATCH: find a driver of the requested ride type
+# ===========================================================================
+DISPATCH_MAX_RINGS = max(1, min(int(os.getenv("DISPATCH_MAX_RINGS") or "6"), 12))
+DISPATCH_OFFER_TTL_SEC = int(os.getenv("DISPATCH_OFFER_TTL_SEC") or "15")
+DISPATCH_TOTAL_SEC = int(os.getenv("DISPATCH_TOTAL_SEC") or "120")
+DISPATCH_STALE_SEC = NEARBY_STALE_SECONDS
+H3_RING_KM = 0.85  # centre-to-centre distance of neighbouring res-8 hexes is about 0.8 km
+ACTIVE_TRIP_STATUSES = ("requested", "accepted", "arrived", "in_progress")
+TRIP_KEYS = (
+    "id", "trip_code", "rider_id", "driver_id", "vehicle_id", "ride_type", "status",
+    "pickup_lat", "pickup_lng", "driver_payout", "cancelled_by", "age", "start_otp",
+)
+
+
+def h3_ring_distance(a, b):
+    """Number of hex rings between two cells, or None when H3 is unavailable."""
+    if h3 is None or a.startswith("grid:") or b.startswith("grid:"):
+        return None
+    try:
+        if hasattr(h3, "grid_distance"):
+            return h3.grid_distance(a, b)
+        return h3.h3_distance(a, b)
+    except Exception:
+        return None
+
+
+def rider_db(fn):
+    """Rider-only endpoint: session check, opens a DB connection, calls fn(conn, uid, ...)."""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if g.session_user.get("user_type") != "rider":
+            return error("Only rider accounts can book rides.", 403)
+        conn = None
+        try:
+            conn = db_connect()
+            return fn(conn, int(g.session_user["user_id"]), *args, **kwargs)
+        except ConfigError as e:
+            log.exception("rider_db: configuration error")
+            return error(str(e), 500)
+        except psycopg2.errors.UniqueViolation:
+            if conn:
+                conn.rollback()
+            return error("You already have an active ride.", 409)
+        except psycopg2.OperationalError:
+            log.exception("rider_db: database connection failed")
+            return error("Could not reach the database right now. Please try again.", 503)
+        except Exception:
+            log.exception("rider_db: unexpected failure")
+            if conn:
+                conn.rollback()
+            return error("Something went wrong. Please try again.", 500)
+        finally:
+            if conn:
+                conn.close()
+
+    return session_required(wrapper)
+
+
+def lock_trip(cur, trip_code):
+    cur.execute(
+        """
+        SELECT id, trip_code, rider_id, driver_id, vehicle_id, ride_type, status,
+               pickup_lat, pickup_lng, driver_payout, cancelled_by,
+               EXTRACT(EPOCH FROM (NOW() - requested_at)), start_otp
+        FROM trips WHERE trip_code = %s FOR UPDATE
+        """,
+        (trip_code,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    trip = dict(zip(TRIP_KEYS, row))
+    trip["age"] = float(trip["age"] or 0)
+    return trip
+
+
+def dispatch_candidates(cur, trip):
+    """Online, fresh, same-type, idle drivers inside the hex rings, nearest ring first."""
+    lat, lng = trip["pickup_lat"], trip["pickup_lng"]
+    pickup_cell = latlng_to_cell(lat, lng)
+    radius_km = DISPATCH_MAX_RINGS * H3_RING_KM + 0.5
+    lat_delta = radius_km / 111.32
+    lng_delta = radius_km / (111.32 * max(math.cos(math.radians(lat)), 0.01))
+    cur.execute(
+        """
+        SELECT ds.driver_id, ds.lat, ds.lng
+        FROM driver_state ds
+        LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
+        WHERE ds.status = 'online'
+          AND COALESCE(dp.ride_type, 'go') = %s
+          AND ds.last_seen > NOW() - make_interval(secs => %s)
+          AND ds.lat BETWEEN %s AND %s
+          AND ds.lng BETWEEN %s AND %s
+          AND NOT EXISTS (
+                SELECT 1 FROM trip_offers o
+                WHERE o.driver_id = ds.driver_id AND o.status = 'pending' AND o.expires_at > NOW())
+          AND NOT EXISTS (
+                SELECT 1 FROM trip_offers o2
+                WHERE o2.trip_id = %s AND o2.driver_id = ds.driver_id)
+        LIMIT 300
+        """,
+        (trip["ride_type"], float(DISPATCH_STALE_SEC),
+         lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta, trip["id"]),
+    )
+    out = []
+    for driver_id, dlat, dlng in cur.fetchall():
+        if dlat is None or dlng is None:
+            continue
+        dist = haversine_km(lat, lng, dlat, dlng)
+        ring = h3_ring_distance(pickup_cell, latlng_to_cell(dlat, dlng))
+        if ring is None:
+            ring = int(dist // H3_RING_KM)
+        if ring > DISPATCH_MAX_RINGS:
+            continue
+        out.append((ring, dist, driver_id))
+    out.sort(key=lambda x: (x[0], x[1]))
+    return out
+
+
+def cancel_trip_rows(cur, trip, by):
+    cur.execute(
+        "UPDATE trips SET status = 'cancelled', cancelled_by = %s, cancelled_at = NOW() WHERE id = %s",
+        (by, trip["id"]),
+    )
+    cur.execute(
+        "UPDATE trip_offers SET status = 'expired', responded_at = NOW() WHERE trip_id = %s AND status = 'pending'",
+        (trip["id"],),
+    )
+    trip["status"] = "cancelled"
+    trip["cancelled_by"] = by
+
+
+def advance_dispatch(cur, trip):
+    """Call with the trip row locked. Expires stale offers, times out, or offers the next driver."""
+    if trip["status"] != "requested":
+        return
+    cur.execute(
+        "UPDATE trip_offers SET status = 'expired', responded_at = NOW() "
+        "WHERE trip_id = %s AND status = 'pending' AND expires_at <= NOW()",
+        (trip["id"],),
+    )
+    if trip["age"] > DISPATCH_TOTAL_SEC:
+        cancel_trip_rows(cur, trip, "system")
+        return
+    cur.execute("SELECT 1 FROM trip_offers WHERE trip_id = %s AND status = 'pending' LIMIT 1", (trip["id"],))
+    if cur.fetchone():
+        return  # a driver is still deciding
+    candidates = dispatch_candidates(cur, trip)
+    if not candidates:
+        return  # keep searching; drivers may come online before the timeout
+    _, dist, driver_id = candidates[0]
+    eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
+    cur.execute(
+        """
+        INSERT INTO trip_offers
+            (trip_id, driver_id, pickup_distance_km, pickup_eta_min, estimated_payout, expires_at)
+        VALUES (%s, %s, %s, %s, %s, NOW() + make_interval(secs => %s))
+        ON CONFLICT (trip_id, driver_id) DO NOTHING
+        """,
+        (trip["id"], driver_id, round(dist, 2), eta, trip["driver_payout"], float(DISPATCH_OFFER_TTL_SEC)),
+    )
+
+
+def driver_vehicle_id(cur, uid):
+    cur.execute(
+        """
+        SELECT dv.id FROM driver_vehicles dv
+        JOIN driver_applications da ON da.id = dv.application_id
+        WHERE da.user_id = %s ORDER BY dv.id DESC LIMIT 1
+        """,
+        (uid,),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def matched_driver_card(cur, trip):
+    cur.execute(
+        """
+        SELECT COALESCE(NULLIF(p.full_name, ''), u.username), dv.make_model, dv.license_plate,
+               st.rating, ds.lat, ds.lng
+        FROM app_users u
+        LEFT JOIN driver_profile p ON p.user_id = u.id
+        LEFT JOIN driver_vehicles dv ON dv.id = %s
+        LEFT JOIN driver_stats st ON st.driver_id = u.id
+        LEFT JOIN driver_state ds ON ds.driver_id = u.id
+        WHERE u.id = %s
+        """,
+        (trip["vehicle_id"], trip["driver_id"]),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    name, vehicle, plate, rating, dlat, dlng = row
+    eta = None
+    if dlat is not None and dlng is not None:
+        eta = pickup_eta_from_distance(
+            trip["ride_type"], haversine_km(trip["pickup_lat"], trip["pickup_lng"], dlat, dlng), 1.0
+        )
+    return {
+        "name": name or "Your driver",
+        "vehicle": vehicle or "",
+        "plate": plate or "",
+        "rating": float(rating) if rating is not None else None,
+        "eta_min": eta,
+        "lat": dlat,
+        "lng": dlng,
+    }
+
+
+# ------------------------- rider endpoints -------------------------
+@app.post("/api/rides/request")
+@rider_db
+def ride_request(conn, uid):
+    data = body_dict()
+    quote_id = str(data.get("quote_id") or "").strip()
+    ride_id = str(data.get("ride_id") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{8,32}", quote_id) or not ride_id:
+        return error("A valid quote_id and ride_id are required.")
+    pickup = data.get("pickup") or {}
+    drop = data.get("drop") or {}
+    p = valid_coords(pickup.get("lat"), pickup.get("lng"))
+    d = valid_coords(drop.get("lat"), drop.get("lng"))
+    if not p or not d:
+        return error("Valid pickup and drop coordinates are required.")
+
+    raw = get_redis().get(f"pricing:quote:{quote_id}")
+    if not raw:
+        return error("This price has expired. Please search again.", 404)
+    quote = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    chosen = next((x for x in quote.get("rides", []) if x["id"] == ride_id), None)
+    if not chosen:
+        return error("That ride type is not part of this price.", 400)
+    if not chosen.get("available"):
+        return error("No drivers are available for this ride type right now.", 409)
+    route = quote.get("route") or {}
+    if latlng_to_cell(p[0], p[1]) != route.get("pickup_h3") or latlng_to_cell(d[0], d[1]) != route.get("drop_h3"):
+        return error("Locations do not match the quoted price. Please search again.", 400)
+
+    b = chosen.get("breakdown") or {}
+    pickup_addr = str(pickup.get("address") or "").strip()[:300] or "Pickup location"
+    drop_addr = str(drop.get("address") or "").strip()[:300] or "Dropoff location"
+
+    with conn.cursor() as cur:
+        # abandoned searches (rider closed the tab) must not block a new request forever
+        cur.execute(
+            "UPDATE trips SET status = 'cancelled', cancelled_by = 'system', cancelled_at = NOW() "
+            "WHERE rider_id = %s AND status = 'requested' AND requested_at < NOW() - make_interval(secs => %s)",
+            (uid, float(DISPATCH_TOTAL_SEC)),
+        )
+        cur.execute(
+            "SELECT trip_code, status FROM trips WHERE rider_id = %s AND status = ANY(%s) LIMIT 1",
+            (uid, list(ACTIVE_TRIP_STATUSES)),
+        )
+        existing = cur.fetchone()
+        if existing:
+            conn.commit()
+            return jsonify({"ok": False, "error": "You already have an active ride.",
+                            "trip_code": existing[0], "status": existing[1]}), 409
+
+        trip_code = "VR" + secrets.token_hex(4).upper()
+        cur.execute(
+            """
+            INSERT INTO trips
+                (trip_code, rider_id, ride_type, quote_id, pickup_address, pickup_lat, pickup_lng,
+                 drop_address, drop_lat, drop_lng, distance_km, duration_min, surge_multiplier,
+                 rider_total, base_fare, distance_time_fare, surge_amount, toll, service_fee)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """,
+            (
+                trip_code, uid, ride_id, quote_id, pickup_addr, p[0], p[1], drop_addr, d[0], d[1],
+                route.get("distance_km"), route.get("traffic_duration_min"),
+                chosen.get("upfront_multiplier") or 1, chosen.get("fare"),
+                b.get("base", 0),
+                float(b.get("distance", 0)) + float(b.get("time", 0)) + float(b.get("minimum_fare_adjustment", 0)),
+                b.get("surge", 0), b.get("toll", 0), b.get("booking_fee", 0),
+            ),
+        )
+        trip = lock_trip(cur, trip_code)
+        advance_dispatch(cur, trip)
+    conn.commit()
+
+    try:
+        record_booking_conversion_cell(get_redis(), route.get("pickup_h3"), ride_id)
+    except Exception:
+        log.exception("ride_request: conversion tracking skipped")
+
+    return jsonify({"ok": True, "trip_code": trip_code, "status": "searching",
+                    "ride_type": ride_id, "timeout_sec": DISPATCH_TOTAL_SEC})
+
+
+@app.get("/api/rides/request/<trip_code>/status")
+@rider_db
+def ride_request_status(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        advance_dispatch(cur, trip)
+        if trip["status"] == "requested":
+            cur.execute("SELECT COUNT(*) FROM trip_offers WHERE trip_id = %s", (trip["id"],))
+            payload = {"ok": True, "status": "searching", "ride_type": trip["ride_type"],
+                       "elapsed_sec": int(trip["age"]), "timeout_sec": DISPATCH_TOTAL_SEC,
+                       "drivers_tried": int(cur.fetchone()[0])}
+        elif trip["status"] == "cancelled":
+            payload = {"ok": True, "status": "cancelled",
+                       "reason": "no_drivers" if trip["cancelled_by"] == "system" else trip["cancelled_by"]}
+        elif trip["status"] in ("accepted", "arrived"):
+            payload = {"ok": True, "status": trip["status"],
+                       "driver": matched_driver_card(cur, trip), "otp": trip["start_otp"]}
+        else:
+            payload = {"ok": True, "status": trip["status"]}
+    conn.commit()
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/rides/request/<trip_code>/cancel")
+@rider_db
+def ride_request_cancel(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        if trip["status"] == "cancelled":
+            return jsonify({"ok": True, "status": "cancelled"})
+        if trip["status"] not in ("requested", "accepted"):
+            return error("This ride can no longer be cancelled.", 409)
+        had_driver = trip["driver_id"]
+        cancel_trip_rows(cur, trip, "rider")
+        if had_driver:  # free the driver again
+            cur.execute(
+                "UPDATE driver_state SET status = 'online', updated_at = NOW() "
+                "WHERE driver_id = %s AND status = 'on_trip'",
+                (had_driver,),
+            )
+    conn.commit()
+    return jsonify({"ok": True, "status": "cancelled"})
+
+
+# ------------------------- driver endpoints -------------------------
+@app.get("/api/driver/offers")
+@driver_only
+def driver_offers(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT o.id, t.trip_code, t.pickup_address, t.drop_address, t.distance_km,
+                   o.pickup_distance_km, o.pickup_eta_min, o.estimated_payout,
+                   GREATEST(EXTRACT(EPOCH FROM (o.expires_at - NOW())), 0),
+                   EXTRACT(EPOCH FROM (o.expires_at - o.offered_at)),
+                   t.pickup_lat, t.pickup_lng, t.drop_lat, t.drop_lng,
+                   t.surge_amount, t.duration_min, rt.name, ru.username,
+                   (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = t.rider_id),
+                   (SELECT COUNT(*) FROM trips x WHERE x.rider_id = t.rider_id AND x.status = 'completed'),
+                   t.rider_note
+            FROM trip_offers o
+            JOIN trips t ON t.id = o.trip_id
+            JOIN app_users ru ON ru.id = t.rider_id
+            LEFT JOIN ride_types rt ON rt.slug = t.ride_type
+            WHERE o.driver_id = %s AND o.status = 'pending'
+              AND o.expires_at > NOW() AND t.status = 'requested'
+            ORDER BY o.offered_at LIMIT 1
+            """,
+            (uid,),
+        )
+        offers = [
+            {
+                "id": r[0], "trip_code": r[1], "pickup": r[2], "drop": r[3], "trip_km": money(r[4]),
+                "pickup_km": money(r[5]), "pickup_eta_min": r[6], "payout": money(r[7]),
+                "expires_in_sec": int(r[8]), "ttl_sec": int(r[9] or 15),
+                "pickup_lat": r[10], "pickup_lng": r[11], "drop_lat": r[12], "drop_lng": r[13],
+                "surge": money(r[14]), "trip_min": int(round(float(r[15] or 0))),
+                "ride_name": r[16] or "", "rider_name": r[17],
+                "rider_rating": float(r[18]) if r[18] is not None else None,
+                "rider_trips": int(r[19] or 0), "note": r[20] or "",
+            }
+            for r in cur.fetchall()
+        ]
+    resp = jsonify({"ok": True, "offers": offers})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/driver/offers/<int:offer_id>/accept")
+@driver_only
+def driver_offer_accept(conn, uid, offer_id):
+    with conn.cursor() as cur:
+        cur.execute("SELECT trip_id FROM trip_offers WHERE id = %s AND driver_id = %s", (offer_id, uid))
+        row = cur.fetchone()
+        if not row:
+            return error("Offer not found.", 404)
+        trip_id = row[0]
+        # same lock order as advance_dispatch: trip first, then offer
+        cur.execute("SELECT status, ride_type FROM trips WHERE id = %s FOR UPDATE", (trip_id,))
+        trip_status, ride_type = cur.fetchone()
+        cur.execute("SELECT status, expires_at > NOW() FROM trip_offers WHERE id = %s FOR UPDATE", (offer_id,))
+        offer_status, still_live = cur.fetchone()
+        if trip_status != "requested" or offer_status != "pending" or not still_live:
+            return error("This ride request is no longer available.", 409)
+        cur.execute(
+            "UPDATE driver_state SET status = 'on_trip', updated_at = NOW() "
+            "WHERE driver_id = %s AND status = 'online' RETURNING lat, lng",
+            (uid,),
+        )
+        pos = cur.fetchone()
+        if not pos:
+            return error("Go online to accept rides.", 409)
+        vehicle_id = driver_vehicle_id(cur, uid)
+        cur.execute("UPDATE trip_offers SET status = 'accepted', responded_at = NOW() WHERE id = %s", (offer_id,))
+        cur.execute(
+            "UPDATE trip_offers SET status = 'expired', responded_at = NOW() "
+            "WHERE trip_id = %s AND id <> %s AND status = 'pending'",
+            (trip_id, offer_id),
+        )
+        cur.execute(
+            "UPDATE trips SET status = 'accepted', driver_id = %s, vehicle_id = %s, accepted_at = NOW() WHERE id = %s",
+            (uid, vehicle_id, trip_id),
+        )
+    conn.commit()
+    invalidate_driver_overview(uid)
+    if pos[0] is not None:
+        try:  # busy drivers must not count as surge supply
+            record_driver_heartbeat(get_redis(), str(uid), ride_type, pos[0], pos[1], available=False)
+        except Exception:
+            log.exception("offer_accept: supply update skipped")
+    return jsonify({"ok": True, "status": "accepted"})
+
+
+@app.post("/api/driver/offers/<int:offer_id>/reject")
+@driver_only
+def driver_offer_reject(conn, uid, offer_id):
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE trip_offers SET status = 'rejected', responded_at = NOW() "
+            "WHERE id = %s AND driver_id = %s AND status = 'pending' RETURNING id",
+            (offer_id, uid),
+        )
+        if not cur.fetchone():
+            return error("Offer not found or already answered.", 404)
+    conn.commit()
+    return jsonify({"ok": True})
+# ===========================================================================
+# DRIVER ACTIVE TRIP: arrived -> PIN -> start -> complete
+# ===========================================================================
+ARRIVE_RADIUS_KM = float(os.getenv("ARRIVE_RADIUS_KM") or "0")  # 0 = don't check (easy testing)
+TRIP_OTP_MAX_ATTEMPTS = int(os.getenv("TRIP_OTP_MAX_ATTEMPTS") or "5")
+
+
+def driver_active_trip(cur, uid):
+    cur.execute(
+        """
+        SELECT t.trip_code, t.status, t.pickup_address, t.pickup_lat, t.pickup_lng,
+               t.drop_address, t.drop_lat, t.drop_lng, t.distance_km, t.duration_min,
+               t.driver_payout, t.surge_amount, t.tip, t.rider_note,
+               rt.name, ru.username,
+               (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = t.rider_id),
+               (SELECT COUNT(*) FROM trips x WHERE x.rider_id = t.rider_id AND x.status = 'completed'),
+               ds.lat, ds.lng
+        FROM trips t
+        JOIN app_users ru ON ru.id = t.rider_id
+        LEFT JOIN ride_types rt ON rt.slug = t.ride_type
+        LEFT JOIN driver_state ds ON ds.driver_id = t.driver_id
+        WHERE t.driver_id = %s AND t.status IN ('accepted', 'arrived', 'in_progress')
+        ORDER BY t.accepted_at DESC NULLS LAST LIMIT 1
+        """,
+        (uid,),
+    )
+    r = cur.fetchone()
+    if not r:
+        return None
+    return {
+        "trip_code": r[0], "status": r[1],
+        "pickup": {"address": r[2], "lat": r[3], "lng": r[4]},
+        "drop": {"address": r[5], "lat": r[6], "lng": r[7]},
+        "distance_km": money(r[8]), "duration_min": money(r[9]),
+        "payout": money(r[10]), "surge": money(r[11]), "tip": money(r[12]),
+        "note": r[13] or "", "ride_name": r[14] or "", "rider_name": r[15],
+        "rider_rating": float(r[16]) if r[16] is not None else None,
+        "rider_trips": int(r[17] or 0),
+        "driver_lat": r[18], "driver_lng": r[19],
+    }
+
+
+def _free_driver(cur, uid):
+    cur.execute(
+        "UPDATE driver_state SET status = 'online', updated_at = NOW() "
+        "WHERE driver_id = %s AND status = 'on_trip' RETURNING lat, lng",
+        (uid,),
+    )
+    pos = cur.fetchone()
+    cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
+    prof = cur.fetchone()
+    return pos, (prof[0] if prof else None)
+
+
+def _supply_back_online(uid, pos, ride_type):
+    if pos and pos[0] is not None and ride_type:
+        try:
+            record_driver_heartbeat(get_redis(), str(uid), ride_type, pos[0], pos[1], available=True)
+        except Exception:
+            log.exception("trip: supply update skipped")
+
+
+@app.get("/api/driver/trip/active")
+@driver_only
+def driver_trip_active(conn, uid):
+    with conn.cursor() as cur:
+        trip = driver_active_trip(cur, uid)
+    resp = jsonify({"ok": True, "trip": trip})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/driver/trip/<trip_code>/arrived")
+@driver_only
+def driver_trip_arrived(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["driver_id"] != uid:
+            return error("Trip not found.", 404)
+        if trip["status"] == "accepted":
+            if ARRIVE_RADIUS_KM > 0:
+                cur.execute("SELECT lat, lng FROM driver_state WHERE driver_id = %s", (uid,))
+                pos = cur.fetchone()
+                if (not pos or pos[0] is None
+                        or haversine_km(pos[0], pos[1], trip["pickup_lat"], trip["pickup_lng"]) > ARRIVE_RADIUS_KM):
+                    conn.rollback()
+                    return error("You are too far from the pickup point.", 409)
+            cur.execute("UPDATE trips SET status = 'arrived', arrived_at = NOW() WHERE id = %s", (trip["id"],))
+        elif trip["status"] != "arrived":
+            return error("This trip is not waiting for pickup.", 409)
+        payload = driver_active_trip(cur, uid)
+    conn.commit()
+    return jsonify({"ok": True, "trip": payload})
+
+
+@app.post("/api/driver/trip/<trip_code>/start")
+@driver_only
+def driver_trip_start(conn, uid, trip_code):
+    code = re.sub(r"\D", "", str(body_dict().get("otp") or ""))
+    if len(code) != 4:
+        return error("Enter the 4-digit PIN.")
+    try:
+        r = get_redis()
+    except ConfigError:
+        r = None
+    fail_key = f"trip:otp:fail:{trip_code}"
+    try:
+        if r is not None:
+            used = r.get(fail_key)
+            if used and int(used) >= TRIP_OTP_MAX_ATTEMPTS:
+                return error("Too many incorrect PINs. Please try again in a few minutes.", 429)
+    except Exception:
+        log.exception("trip_start: attempt check skipped")
+
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["driver_id"] != uid:
+            return error("Trip not found.", 404)
+        if trip["status"] == "in_progress":
+            payload = driver_active_trip(cur, uid)
+        elif trip["status"] != "arrived":
+            return error("Mark that you have arrived at the pickup first.", 409)
+        else:
+            if not hmac.compare_digest(str(trip["start_otp"] or ""), code):
+                conn.rollback()
+                try:
+                    if r is not None and r.incr(fail_key) == 1:
+                        r.expire(fail_key, 900)
+                except Exception:
+                    log.exception("trip_start: could not count failed PIN")
+                return error("Incorrect PIN. Ask the rider to check their PIN.", 400)
+            cur.execute("UPDATE trips SET status = 'in_progress', started_at = NOW() WHERE id = %s", (trip["id"],))
+            payload = driver_active_trip(cur, uid)
+    conn.commit()
+    try:
+        if r is not None:
+            r.delete(fail_key)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "trip": payload})
+
+
+@app.post("/api/driver/trip/<trip_code>/complete")
+@driver_only
+def driver_trip_complete(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["driver_id"] != uid:
+            return error("Trip not found.", 404)
+        if trip["status"] != "in_progress":
+            return error("Start the trip with the rider's PIN first.", 409)
+        cur.execute(
+            """
+            UPDATE trips SET status = 'completed', completed_at = NOW() WHERE id = %s
+            RETURNING driver_payout, tip, distance_km, pickup_address, drop_address
+            """,
+            (trip["id"],),
+        )
+        payout, tip, dist, pickup_addr, drop_addr = cur.fetchone()
+        cur.execute(
+            "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
+            "VALUES (%s, 'trip', %s, %s) ON CONFLICT DO NOTHING",
+            (uid, payout - tip, trip["id"]),
+        )
+        if tip > 0:
+            cur.execute(
+                "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
+                "VALUES (%s, 'tip', %s, %s) ON CONFLICT DO NOTHING",
+                (uid, tip, trip["id"]),
+            )
+        pos, ride_type = _free_driver(cur, uid)
+    conn.commit()
+    invalidate_driver_overview(uid)
+    _supply_back_online(uid, pos, ride_type)
+    return jsonify({
+        "ok": True,
+        "summary": {
+            "trip_code": trip_code, "payout": money(payout), "tip": money(tip),
+            "distance_km": money(dist), "pickup": pickup_addr, "drop": drop_addr,
+        },
+    })
+
+
+@app.post("/api/driver/trip/<trip_code>/cancel")
+@driver_only
+def driver_trip_cancel(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["driver_id"] != uid:
+            return error("Trip not found.", 404)
+        if trip["status"] not in ("accepted", "arrived"):
+            return error("You can't cancel once the trip has started.", 409)
+        cancel_trip_rows(cur, trip, "driver")
+        pos, ride_type = _free_driver(cur, uid)
+    conn.commit()
+    invalidate_driver_overview(uid)
+    _supply_back_online(uid, pos, ride_type)
+    return jsonify({"ok": True, "status": "cancelled"})
 init_db()
 
 if __name__ == "__main__":
