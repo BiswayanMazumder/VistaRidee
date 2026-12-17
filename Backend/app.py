@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import time
 
@@ -99,6 +100,7 @@ LOGIN_CHALLENGE_TTL = int(os.getenv("LOGIN_CHALLENGE_TTL") or "600")
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{8,64}$")
 
 _rate_lock = threading.Lock()
+_pool = ThreadPoolExecutor(max_workers=8)
 _last_nominatim_ts = 0.0
 _redis = None
 
@@ -1660,7 +1662,7 @@ def pricing_weather(lat, lng):
                 "current": "temperature_2m,precipitation,weather_code",
                 "timezone": "auto",
             },
-            timeout=4,
+            timeout=1.5,
         )
         res.raise_for_status()
         cur = (res.json() or {}).get("current") or {}
@@ -1983,7 +1985,164 @@ def compute_od_adjustment(r, drop_cell: str, product_id: str, distance_km: float
     if drop_ratio > 1.4:
         return round(1.0 - min(0.05, (drop_ratio - 1.4) * 0.04), 3)
     return 1.0
+def _blend(live_d, live_s, env_pressure):
+    """Same Bayesian-prior blend as _cell_supply_demand, but with counts already fetched."""
+    return (float(live_d) + 3.0 * env_pressure,
+            float(live_s) + 3.5 / max(0.7, math.sqrt(env_pressure)))
 
+
+def compute_all_surge(r, pickup_cell, products, env_pressure, max_surge, min_mult):
+    """Surge for ALL products using 2-3 Redis round trips instead of ~110."""
+    def priors_only():
+        return {
+            p["id"]: compute_h3_surge(None, pickup_cell, p["id"], env_pressure,
+                                      p["surge_sensitivity"], max_surge, min_mult)
+            for p in products
+        }
+
+    if r is None:
+        return priors_only()
+    try:
+        now_ts = time.time()
+        results = {}
+
+        # Round trip 1: cached surge for every product + record quote impressions
+        pipe = r.pipeline()
+        for p in products:
+            pipe.get(f"mp:surge:{p['id']}:{pickup_cell}")
+        for p in products:
+            k = f"mp:quotes:{p['id']}:{pickup_cell}"
+            pipe.zadd(k, {secrets.token_hex(6): now_ts})
+            pipe.zremrangebyscore(k, 0, now_ts - 900)
+            pipe.expire(k, 1200)
+        out = pipe.exec()
+        cached = out[: len(products)]
+
+        miss = []
+        for p, c in zip(products, cached):
+            if c:
+                obj = json.loads(c) if isinstance(c, (str, bytes)) else c
+                results[p["id"]] = (obj["mult"], obj["ratio"], obj["supply"])
+            else:
+                miss.append(p)
+        if not miss:
+            return results
+
+        # Round trip 2: every count needed for the missed products
+        cells = [pickup_cell] + cell_neighbors(pickup_cell)
+        n = len(cells)
+        pipe = r.pipeline()
+        for cell in cells:
+            pipe.zcount(f"mp:demand:{cell}", now_ts - DEMAND_WINDOW_SEC, "+inf")
+        for p in miss:
+            pid = p["id"]
+            for cell in cells:
+                pipe.zcount(f"mp:supply:{pid}:{cell}", now_ts - SUPPLY_TTL_SEC, "+inf")
+            pipe.zcount(f"mp:quotes:{pid}:{pickup_cell}", now_ts - 900, "+inf")
+            pipe.zcount(f"mp:books:{pid}:{pickup_cell}", now_ts - 900, "+inf")
+            pipe.get(f"mp:surge_prev:{pid}:{pickup_cell}")
+        out = pipe.exec()
+        demand = out[:n]
+        idx = n
+
+        wpipe = r.pipeline()
+        for p in miss:
+            pid = p["id"]
+            sup = out[idx: idx + n]
+            quotes = int(out[idx + n] or 0)
+            books = int(out[idx + n + 1] or 0)
+            prev_raw = out[idx + n + 2]
+            idx += n + 3
+
+            ratios, mults, sups = [], [], []
+            for i in range(n):
+                dd, ss = _blend(demand[i], sup[i], env_pressure)
+                ratios.append(dd / max(0.5, ss))
+                sups.append(ss)
+                mults.append(_ratio_to_multiplier(ratios[i], max_surge, min_mult))
+
+            if n > 1:
+                spatial = 0.55 * mults[0] + 0.45 * (sum(mults[1:]) / (n - 1))
+                eff_sup = sups[0] + 0.35 * sum(sups[1:])
+            else:
+                spatial, eff_sup = mults[0], sups[0]
+
+            damping = 1.0
+            if quotes >= 10:
+                conv = books / float(quotes)
+                if conv < TARGET_CONVERSION:
+                    damping = max(0.5, conv / TARGET_CONVERSION)
+
+            if spatial > 1.0:
+                target = 1.0 + (spatial - 1.0) * p["surge_sensitivity"] * damping
+            else:
+                target = spatial
+
+            if prev_raw is not None:
+                prev = float(prev_raw)
+                ema = 0.6 * target + 0.4 * prev
+                target = max(prev - SURGE_MAX_STEP, min(prev + SURGE_MAX_STEP, ema))
+
+            final = round(max(min_mult, min(max_surge, target)), 1)
+            results[pid] = (final, round(ratios[0], 2), round(eff_sup, 2))
+            wpipe.set(f"mp:surge:{pid}:{pickup_cell}",
+                      json.dumps({"mult": final, "ratio": round(ratios[0], 2), "supply": round(eff_sup, 2)}),
+                      ex=SURGE_CACHE_TTL_SEC)
+            wpipe.set(f"mp:surge_prev:{pid}:{pickup_cell}", str(final), ex=SURGE_PREV_TTL_SEC)
+
+        # Round trip 3: write back (cheap, one request)
+        try:
+            wpipe.exec()
+        except Exception:
+            log.exception("surge: cache write failed")
+        return results
+    except Exception:
+        log.exception("surge: batched redis failed, using priors")
+        return priors_only()
+
+
+def compute_all_od(r, drop_cell, products, distance_km, env_pressure):
+    """O-D factor for all products in ONE Redis round trip."""
+    if distance_km < 4.0:
+        return {p["id"]: 1.0 for p in products}
+    live_d, live_s = 0.0, [0.0] * len(products)
+    if r is not None:
+        try:
+            now_ts = time.time()
+            pipe = r.pipeline()
+            pipe.zcount(f"mp:demand:{drop_cell}", now_ts - DEMAND_WINDOW_SEC, "+inf")
+            for p in products:
+                pipe.zcount(f"mp:supply:{p['id']}:{drop_cell}", now_ts - SUPPLY_TTL_SEC, "+inf")
+            out = pipe.exec()
+            live_d = float(out[0])
+            live_s = [float(x) for x in out[1:]]
+        except Exception:
+            log.exception("od: redis failed, using priors")
+    result = {}
+    for p, ls in zip(products, live_s):
+        dd, ss = _blend(live_d, ls, env_pressure)
+        ratio = dd / max(0.5, ss)
+        if ratio < 0.55:
+            f = round(1.0 + min(0.08, (0.55 - ratio) * 0.2), 3)
+        elif ratio > 1.4:
+            f = round(1.0 - min(0.05, (ratio - 1.4) * 0.04), 3)
+        else:
+            f = 1.0
+        result[p["id"]] = f
+    return result
+
+
+def _load_supply(lat, lng):
+    conn = None
+    try:
+        conn = db_connect()
+        return live_supply_by_type(conn, lat, lng, NEARBY_RADIUS_KM)
+    except Exception:
+        log.exception("pricing: live driver supply lookup failed")
+        return {}
+    finally:
+        if conn:
+            conn.close()
 
 def estimate_pickup_eta_min(base_eta: int, supply_density: float, traffic_ratio: float) -> int:
     """
@@ -2046,7 +2205,9 @@ def pricing_quote():
     # Map pickup and dropoff to H3 hexagons
     pickup_cell = latlng_to_cell(p[0], p[1])
     drop_cell = latlng_to_cell(d[0], d[1])
-    active_eyeballs = record_rider_eyeball(r, pickup_cell, fingerprint)
+    # run the DB supply lookup and the eyeball write in parallel with everything else
+    f_supply = _pool.submit(_load_supply, p[0], p[1])
+    f_eyes = _pool.submit(record_rider_eyeball, r, pickup_cell, fingerprint)
 
     # Environmental context acts ONLY as a prior when live driver telemetry is sparse,
     # and as human-readable context for why supply/demand is imbalanced.
@@ -2078,38 +2239,29 @@ def pricing_quote():
     near_km = min(billable_km, 20.0)
     far_km = max(0.0, billable_km - 20.0)
 
-    supply = {}
-    supply_conn = None
+    products = get_pricing_products()
+    surge_map = compute_all_surge(r, pickup_cell, products, env_pressure,
+                                  state_max_surge, MIN_DYNAMIC_MULT)
+    od_map = compute_all_od(r, drop_cell, products, distance_km, env_pressure)
+
     try:
-        supply_conn = db_connect()
-        supply = live_supply_by_type(supply_conn, p[0], p[1], NEARBY_RADIUS_KM)
+        supply = f_supply.result(timeout=6)
     except Exception:
-        log.exception("pricing: live driver supply lookup failed")
-    finally:
-        if supply_conn:
-            supply_conn.close()
+        log.exception("pricing: supply future failed")
+        supply = {}
+    try:
+        active_eyeballs = f_eyes.result(timeout=6)
+    except Exception:
+        active_eyeballs = 1
 
     rides = []
     headline_surge = 0.0
     headline_ratio = 0.0
 
-    for prod in get_pricing_products():
+    for prod in products:
         pid = prod["id"]
-        record_quote_impression(r, pickup_cell, pid)
-
-        # 1. Per-product H3 smoothed supply-demand multiplier
-        eff_surge, ds_ratio, supply_density = compute_h3_surge(
-            r=r,
-            pickup_cell=pickup_cell,
-            product_id=pid,
-            env_pressure=env_pressure,
-            surge_sensitivity=prod["surge_sensitivity"],
-            max_surge=state_max_surge,
-            min_mult=MIN_DYNAMIC_MULT,
-        )
-
-        # 2. Upfront route O-D liquidity adjustment
-        od_factor = compute_od_adjustment(r, drop_cell, pid, distance_km, env_pressure)
+        eff_surge, ds_ratio, supply_density = surge_map[pid]
+        od_factor = od_map[pid]
 
         # Combine multiplier + O-D factor while strictly honoring legal bounds
         upfront_mult = max(MIN_DYNAMIC_MULT, min(state_max_surge, round(eff_surge * od_factor, 2)))
@@ -3802,9 +3954,7 @@ def onboarding_save_activation(conn):
 
 
 def onboarding_admin_allowed():
-    token = os.getenv("DRIVER_ADMIN_TOKEN") or os.getenv("RIDE_ADMIN_TOKEN") or ""
-    supplied = request.headers.get("X-Admin-Token", "")
-    return bool(token) and hmac.compare_digest(supplied.encode(), token.encode())
+    return g.session_user.get("user_type") == "admin" #change to rider/driver when running
 
 BG_CHECK_PROVIDER = "internal"
 BG_CHECK_STATUS = "clear"   # allowed: submitted, in_review, clear, consider, failed
@@ -3919,6 +4069,7 @@ def push_approved_driver_data(cur, uid):
             (vehicle[0], uid),
         )
 @app.post("/api/driver/onboarding/admin/review")
+@session_required
 @onboarding_endpoint
 def onboarding_admin_review(conn):
     if not onboarding_admin_allowed():
@@ -3967,6 +4118,7 @@ def onboarding_admin_review(conn):
 
 
 @app.get("/api/driver/onboarding/admin/<int:target>/documents/<doc_type>")
+@session_required
 @onboarding_endpoint
 def onboarding_admin_document(conn, target, doc_type):
     if not onboarding_admin_allowed():
