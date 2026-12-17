@@ -98,7 +98,9 @@ LOGIN_FAIL_LIMIT = int(os.getenv("LOGIN_FAIL_LIMIT") or "5")
 LOGIN_FAIL_WINDOW = int(os.getenv("LOGIN_FAIL_WINDOW") or "900")
 LOGIN_CHALLENGE_TTL = int(os.getenv("LOGIN_CHALLENGE_TTL") or "600")
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{8,64}$")
-
+DISPATCH_BROADCAST_RADIUS_KM = float(os.getenv("DISPATCH_BROADCAST_RADIUS_KM") or "2")
+DISPATCH_RADIUS_STEP_KM = float(os.getenv("DISPATCH_RADIUS_STEP_KM") or "1")
+DISPATCH_MAX_BROADCAST = int(os.getenv("DISPATCH_MAX_BROADCAST") or "10")
 _rate_lock = threading.Lock()
 _pool = ThreadPoolExecutor(max_workers=8)
 _last_nominatim_ts = 0.0
@@ -338,7 +340,7 @@ SELECT u.id AS driver_id,
   (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = u.id) AS rating,
   (SELECT COUNT(*) FROM trip_ratings WHERE ratee_id = u.id) AS rated_trips,
   (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'accepted')
-          / NULLIF(COUNT(*) FILTER (WHERE status <> 'pending'), 0), 1)
+          / NULLIF(COUNT(*) FILTER (WHERE status NOT IN ('pending','taken')), 0), 1)
      FROM trip_offers WHERE driver_id = u.id) AS acceptance_pct,
   (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE driver_cancelled_at IS NOT NULL)
           / NULLIF(COUNT(*) FILTER (WHERE status = 'accepted' OR driver_cancelled_at IS NOT NULL), 0), 1)
@@ -5088,17 +5090,30 @@ def advance_dispatch(cur, trip):
     candidates = dispatch_candidates(cur, trip)
     if not candidates:
         return  # keep searching; drivers may come online before the timeout
-    _, dist, driver_id = candidates[0]
-    eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
-    cur.execute(
-        """
-        INSERT INTO trip_offers
-            (trip_id, driver_id, pickup_distance_km, pickup_eta_min, estimated_payout, expires_at)
-        VALUES (%s, %s, %s, %s, %s, NOW() + make_interval(secs => %s))
-        ON CONFLICT (trip_id, driver_id) DO NOTHING
-        """,
-        (trip["id"], driver_id, round(dist, 2), eta, trip["driver_payout"], float(DISPATCH_OFFER_TTL_SEC)),
+
+    # Radius starts small and grows each offer window, so far-away drivers
+    # only get the ride if nobody close accepted.
+    wave = int(trip["age"] // DISPATCH_OFFER_TTL_SEC)
+    radius = min(
+        DISPATCH_MAX_RINGS * H3_RING_KM,
+        DISPATCH_BROADCAST_RADIUS_KM + DISPATCH_RADIUS_STEP_KM * wave,
     )
+    batch = [c for c in candidates if c[1] <= radius][:DISPATCH_MAX_BROADCAST]
+    if not batch:
+        return
+
+    for _, dist, driver_id in batch:
+        eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
+        cur.execute(
+            """
+            INSERT INTO trip_offers
+                (trip_id, driver_id, pickup_distance_km, pickup_eta_min, estimated_payout, expires_at)
+            VALUES (%s, %s, %s, %s, %s, NOW() + make_interval(secs => %s))
+            ON CONFLICT (trip_id, driver_id) DO NOTHING
+            """,
+            (trip["id"], driver_id, round(dist, 2), eta,
+             trip["driver_payout"], float(DISPATCH_OFFER_TTL_SEC)),
+        )
 
 
 def driver_vehicle_id(cur, uid):
@@ -5500,13 +5515,29 @@ def driver_offer_accept(conn, uid, offer_id):
         if not row:
             return error("Offer not found.", 404)
         trip_id = row[0]
-        # same lock order as advance_dispatch: trip first, then offer
-        cur.execute("SELECT status, ride_type FROM trips WHERE id = %s FOR UPDATE", (trip_id,))
-        trip_status, ride_type = cur.fetchone()
-        cur.execute("SELECT status, expires_at > NOW() FROM trip_offers WHERE id = %s FOR UPDATE", (offer_id,))
-        offer_status, still_live = cur.fetchone()
-        if trip_status != "requested" or offer_status != "pending" or not still_live:
+
+        # Atomic claim: only one driver can flip requested -> accepted
+        cur.execute(
+            "UPDATE trips SET status = 'accepted', driver_id = %s, accepted_at = NOW() "
+            "WHERE id = %s AND status = 'requested' RETURNING ride_type",
+            (uid, trip_id),
+        )
+        claimed = cur.fetchone()
+        if not claimed:
+            conn.rollback()
+            return error("Another driver already accepted this ride.", 409)
+        ride_type = claimed[0]
+
+        # My own offer must still be live
+        cur.execute(
+            "UPDATE trip_offers SET status = 'accepted', responded_at = NOW() "
+            "WHERE id = %s AND driver_id = %s AND status = 'pending' AND expires_at > NOW() RETURNING id",
+            (offer_id, uid),
+        )
+        if not cur.fetchone():
+            conn.rollback()  # also undoes the claim above
             return error("This ride request is no longer available.", 409)
+
         cur.execute(
             "UPDATE driver_state SET status = 'on_trip', updated_at = NOW() "
             "WHERE driver_id = %s AND status = 'online' RETURNING lat, lng",
@@ -5514,22 +5545,21 @@ def driver_offer_accept(conn, uid, offer_id):
         )
         pos = cur.fetchone()
         if not pos:
+            conn.rollback()
             return error("Go online to accept rides.", 409)
-        vehicle_id = driver_vehicle_id(cur, uid)
-        cur.execute("UPDATE trip_offers SET status = 'accepted', responded_at = NOW() WHERE id = %s", (offer_id,))
+
+        cur.execute("UPDATE trips SET vehicle_id = %s WHERE id = %s", (driver_vehicle_id(cur, uid), trip_id))
+
+        # Withdraw the offer from every other driver
         cur.execute(
-            "UPDATE trip_offers SET status = 'expired', responded_at = NOW() "
+            "UPDATE trip_offers SET status = 'taken', responded_at = NOW() "
             "WHERE trip_id = %s AND id <> %s AND status = 'pending'",
             (trip_id, offer_id),
-        )
-        cur.execute(
-            "UPDATE trips SET status = 'accepted', driver_id = %s, vehicle_id = %s, accepted_at = NOW() WHERE id = %s",
-            (uid, vehicle_id, trip_id),
         )
     conn.commit()
     invalidate_driver_overview(uid)
     if pos[0] is not None:
-        try:  # busy drivers must not count as surge supply
+        try:
             record_driver_heartbeat(get_redis(), str(uid), ride_type, pos[0], pos[1], available=False)
         except Exception:
             log.exception("offer_accept: supply update skipped")
