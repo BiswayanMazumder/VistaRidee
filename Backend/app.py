@@ -5733,11 +5733,11 @@ def driver_trip_complete(conn, uid, trip_code):
         cur.execute(
             """
             UPDATE trips SET status = 'completed', completed_at = NOW() WHERE id = %s
-            RETURNING driver_payout, tip, distance_km, pickup_address, drop_address
+            RETURNING driver_payout, tip, distance_km, pickup_address, drop_address, rider_total
             """,
             (trip["id"],),
         )
-        payout, tip, dist, pickup_addr, drop_addr = cur.fetchone()
+        payout, tip, dist, pickup_addr, drop_addr, rider_total = cur.fetchone()
         cur.execute(
             "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
             "VALUES (%s, 'trip', %s, %s) ON CONFLICT DO NOTHING",
@@ -5756,7 +5756,9 @@ def driver_trip_complete(conn, uid, trip_code):
     return jsonify({
         "ok": True,
         "summary": {
-            "trip_code": trip_code, "payout": money(payout), "tip": money(tip),
+            "trip_code": trip_code,
+            "fare": money(rider_total if rider_total is not None else payout),
+            "payout": money(payout), "tip": money(tip),
             "distance_km": money(dist), "pickup": pickup_addr, "drop": drop_addr,
         },
     })

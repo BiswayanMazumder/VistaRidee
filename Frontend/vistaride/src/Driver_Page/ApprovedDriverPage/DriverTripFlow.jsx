@@ -33,7 +33,26 @@ const instruction = (steps) => {
   else what = `Turn ${m.modifier}${road}`
   return `${what} in ${fmtDist(steps[0].distance)}`
 }
+const mapsWebUrl = (dest, origin) =>
+  `https://www.google.com/maps/dir/?api=1${origin ? `&origin=${origin.lat},${origin.lng}` : ''}&destination=${dest.lat},${dest.lng}&travelmode=driving&dir_action=navigate`
 
+const startNavigation = (dest, driverPos) => {
+  const ua = navigator.userAgent || ''
+  const isAndroid = /Android/i.test(ua)
+  const isMobile = /Android|iPhone|iPad/i.test(ua)
+  // On phones Google uses real GPS. On desktop, pass the app's position as the start.
+  const webUrl = mapsWebUrl(dest, isMobile ? null : driverPos)
+
+  if (isAndroid) {
+    window.location.href = `google.navigation:q=${dest.lat},${dest.lng}&mode=d`
+    setTimeout(() => {
+      if (!document.hidden) window.open(webUrl, '_blank', 'noopener,noreferrer')
+    }, 1500)
+    return
+  }
+
+  window.open(webUrl, '_blank', 'noopener,noreferrer')
+}
 const pin = (kind) =>
   L.divIcon({
     className: 'dtf-pin-wrap',
@@ -283,7 +302,13 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
     ? new Date(Date.now() + route.duration * 1000).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true })
     : ''
   const turn = route ? instruction(route.steps) : ''
-
+  // Before pickup (accepted/arrived) -> navigate to pickup.
+  // After pickup (in_progress) -> navigate to drop.
+  const navTarget = stage === 'in_progress' ? trip.drop : trip.pickup
+  const navLabel = stage === 'in_progress' ? 'Navigate to dropoff' : 'Navigate to pickup'
+  const openNavigation = () => {
+    startNavigation(navTarget, driver)
+  }
   let banner = ''
   let headline = ''
   if (stage === 'accepted') {
@@ -360,6 +385,10 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
         </div>
 
         <div className="dtf-panel-foot">
+          <button type="button" className="dtf-navigate" onClick={openNavigation}>
+            ➤ {navLabel}
+          </button>
+
           {stage === 'accepted' && (
             <>
               <button type="button" className="dtf-primary" disabled={busy} onClick={onArrived}>
@@ -609,7 +638,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
           <div className="dtf-offer dtf-summary">
             <div className="dtf-summary-check">✓</div>
             <h2>Trip completed</h2>
-            <p className="dtf-summary-amount">{money(summary.payout)}</p>
+            <p className="dtf-summary-amount">{money(summary.fare)}</p>
             <p className="dtf-muted">
               {summary.distance_km} km{summary.tip > 0 ? ` • includes ${money(summary.tip)} tip` : ''}
             </p>
