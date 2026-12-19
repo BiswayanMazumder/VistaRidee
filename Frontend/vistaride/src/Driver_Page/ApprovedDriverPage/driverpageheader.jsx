@@ -99,6 +99,16 @@ const Driverpageheader = ({ onSignOut, onSearch }) => {
         return () => document.removeEventListener('mousedown', onClick)
     }, [])
 
+    // Sync header when the sidebar toggles online/offline
+    useEffect(() => {
+        const onStatus = (e) => {
+            const s = e && e.detail && e.detail.status
+            if (s) setHeader((h) => (h ? { ...h, status: s } : h))
+        }
+        window.addEventListener('driver:status', onStatus)
+        return () => window.removeEventListener('driver:status', onStatus)
+    }, [])
+
     useEffect(() => {
         if (!error) return undefined
         const t = setTimeout(() => setError(''), 5000)
@@ -117,6 +127,7 @@ const Driverpageheader = ({ onSignOut, onSearch }) => {
                 jsonBody('POST', { online: goOnline, ...(pos || {}) })
             )
             setHeader((h) => ({ ...h, status: data.status }))
+            window.dispatchEvent(new CustomEvent('driver:status', { detail: { status: data.status } }))
         } catch (e) {
             setError(e?.message || 'Could not update your status.')
         } finally {

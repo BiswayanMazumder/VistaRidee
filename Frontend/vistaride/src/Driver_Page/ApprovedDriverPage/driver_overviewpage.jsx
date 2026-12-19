@@ -358,6 +358,23 @@ const Driver_overviewpage = () => {
   }, [driverStatus])
   /* =============================================================================== */
 
+  // Sync sidebar when the header toggles online/offline
+  useEffect(() => {
+    const onStatus = (e) => {
+      const status = e && e.detail && e.detail.status
+      if (status) {
+        setData((prev) =>
+          prev && prev.driver.status !== status
+            ? { ...prev, driver: { ...prev.driver, status } }
+            : prev
+        )
+      }
+      load(true)
+    }
+    window.addEventListener('driver:status', onStatus)
+    return () => window.removeEventListener('driver:status', onStatus)
+  }, [load])
+
   useEffect(() => {
     if (!toast) return undefined
     const t = setTimeout(() => setToast(''), 4000)
@@ -403,7 +420,7 @@ const Driver_overviewpage = () => {
       })
       if (!res || res.ok === false) throw new Error((res && res.error) || 'Could not change your status.')
       window.dispatchEvent(new CustomEvent('driver:status', { detail: { status: res.status } }))
-      await load(true)
+      // the driver:status listener already refreshes the data
     } catch (e) {
       setToast(e.message || 'Could not change your status.')
     } finally {
@@ -664,6 +681,7 @@ const Driver_overviewpage = () => {
                     {data.recent_trips.length === 0 ? (
                       <p className="dov-muted dov-mt">No trips yet. Go online to start earning.</p>
                     ) : (
+                      <div className="dov-table-wrap">
                       <table className="dov-table">
                         <thead>
                           <tr>
@@ -682,7 +700,7 @@ const Driver_overviewpage = () => {
                             <tr key={t.id}>
                               <td data-label="Date & Time">{fmtTripTime(t.at)}</td>
                               <td data-label="Trip ID">#{t.code}</td>
-                              <td data-label="Route & Distance">
+                              <td data-label="Route & Distance" className="dov-route">
                                 {t.pickup} to {t.drop} • {t.distance_km} km
                               </td>
                               <td data-label="Vehicle">{t.vehicle || '—'}</td>
@@ -691,7 +709,7 @@ const Driver_overviewpage = () => {
                               <td data-label="Total" className="dov-strong">
                                 {inr(t.total)}
                               </td>
-                              <td data-label="Status">
+                              <td data-label="Status" className="dov-nowrap">
                                 <span className={`dov-chip ${t.status}`}>
                                   {t.status === 'completed' ? 'Completed' : 'Cancelled'}
                                 </span>
@@ -700,6 +718,7 @@ const Driver_overviewpage = () => {
                           ))}
                         </tbody>
                       </table>
+                      </div>
                     )}
                     <button type="button" className="dov-viewall"
                     // onClick={() => navigate('/driver/trips')}

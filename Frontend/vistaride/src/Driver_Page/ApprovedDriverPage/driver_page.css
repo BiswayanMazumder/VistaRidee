@@ -1399,3 +1399,27 @@
 .dtf-navigate:active {
   transform: scale(0.98);
 }
+/* ===== Recent Trips table overflow fix ===== */
+.dov-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.dov-table .dov-route {
+  min-width: 180px;
+  max-width: 260px;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.dov-table .dov-nowrap,
+.dov-chip {
+  white-space: nowrap;
+}
+
+@media (max-width: 1100px) {
+  .dov-table .dov-route {
+    min-width: 0;
+    max-width: none;
+  }
+}
