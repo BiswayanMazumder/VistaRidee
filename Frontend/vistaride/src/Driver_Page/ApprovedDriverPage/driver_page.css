@@ -1423,3 +1423,93 @@
     max-width: none;
   }
 }
+/* ===== Cash out / bank modals ===== */
+.dov-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 1000;
+}
+.dov-modal {
+  background: #fff;
+  color: #111;
+  width: 100%;
+  max-width: 440px;
+  max-height: 92vh;
+  overflow-y: auto;
+  border-radius: 16px;
+  padding: 24px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
+}
+.dov-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.dov-modal-head h3 { margin: 0; font-size: 20px; }
+.dov-modal-x {
+  border: 0;
+  background: #f1f1f1;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+.dov-modal-amount { font-size: 40px; font-weight: 700; margin: 12px 0 0; }
+.dov-modal-account {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #f6f6f6;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin: 16px 0;
+}
+.dov-bank-ico {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: #111;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.dov-modal-account-text { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.dov-modal-account-text span { font-size: 13px; color: #666; }
+.dov-modal-rows { border-top: 1px solid #eee; margin-bottom: 16px; }
+.dov-modal-rows > div {
+  display: flex;
+  justify-content: space-between;
+  padding: 10px 0;
+  border-bottom: 1px solid #eee;
+  font-size: 14px;
+}
+.dov-modal-rows .dov-modal-total { font-weight: 700; font-size: 16px; border-bottom: 0; }
+.dov-field { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
+.dov-field label { font-size: 13px; font-weight: 600; }
+.dov-field input {
+  height: 44px;
+  border: 1px solid #d4d4d4;
+  border-radius: 10px;
+  padding: 0 12px;
+  font-size: 15px;
+  background: #fff;
+  color: #111;
+}
+.dov-field input:focus { outline: 2px solid #111; border-color: #111; }
+.dov-field-err { color: #c62828; font-size: 12px; }
+.dov-modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 20px; }
+.dov-toast { z-index: 1100; }
+
+@media (max-width: 600px) {
+  .dov-modal-backdrop { align-items: flex-end; padding: 0; }
+  .dov-modal { max-width: none; border-radius: 16px 16px 0 0; }
+}

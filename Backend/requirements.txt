@@ -7,3 +7,4 @@ upstash-redis>=1.0
 h3
 cryptography>=46.0
 leaflet
+reportlab

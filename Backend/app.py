@@ -226,6 +226,9 @@ CREATE TABLE IF NOT EXISTS payout_methods (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_default_payout_method ON payout_methods (driver_id) WHERE is_default AND is_active;
+ALTER TABLE payout_methods ADD COLUMN IF NOT EXISTS holder_name TEXT;
+ALTER TABLE payout_methods ADD COLUMN IF NOT EXISTS ifsc TEXT;
+ALTER TABLE payout_methods ADD COLUMN IF NOT EXISTS account_enc TEXT;
 
 CREATE TABLE IF NOT EXISTS payouts (
     id BIGSERIAL PRIMARY KEY,
@@ -4334,6 +4337,7 @@ DRIVER_OVERVIEW_TTL = int(os.getenv("DRIVER_OVERVIEW_TTL") or "30")
 DRIVER_WEEKLY_ONLINE_GOAL_HOURS = max(1.0, float(os.getenv("DRIVER_WEEKLY_ONLINE_GOAL_HOURS") or "40"))
 INSTANT_PAY_MIN = Decimal(os.getenv("INSTANT_PAY_MIN") or "100")
 INSTANT_PAY_FEE_PCT = Decimal(os.getenv("INSTANT_PAY_FEE_PCT") or "0")
+PAYOUT_SIMULATE = (os.getenv("PAYOUT_SIMULATE") or "no").strip().lower() in ("yes", "true", "1", "on")
 DOC_EXPIRY_WARN_DAYS = int(os.getenv("DOC_EXPIRY_WARN_DAYS") or "30")
 DRIVER_DOC_LABELS = (
     ("license", "Driving Licence"),
@@ -4476,7 +4480,7 @@ def build_driver_overview(conn, uid):
 
         cur.execute(
             """
-            SELECT method_type, provider_name, last4 FROM payout_methods
+            SELECT method_type, provider_name, last4, holder_name, ifsc FROM payout_methods
             WHERE driver_id = %s AND is_default AND is_active LIMIT 1
             """,
             (uid,),
@@ -4621,7 +4625,14 @@ def build_driver_overview(conn, uid):
     method_payload = None
     if method:
         label = method[1] + (f" ••{method[2]}" if method[2] else "")
-        method_payload = {"type": method[0], "label": label}
+        method_payload = {
+            "type": method[0],
+            "label": label,
+            "bank_name": method[1],
+            "last4": method[2] or "",
+            "holder_name": method[3] or "",
+            "ifsc": method[4] or "",
+        }
 
     return {
         "ok": True,
@@ -4668,6 +4679,8 @@ def build_driver_overview(conn, uid):
             "available": money(available),
             "method": method_payload,
             "min_amount": money(INSTANT_PAY_MIN),
+            "fee_pct": float(INSTANT_PAY_FEE_PCT),
+            "fee": money((available * INSTANT_PAY_FEE_PCT / Decimal(100)).quantize(Decimal("0.01"), ROUND_HALF_UP)),
             "can_cash_out": method_payload is not None and available >= INSTANT_PAY_MIN,
             "last_payout": (
                 {
@@ -4744,12 +4757,14 @@ def driver_instant_payout(conn, uid):
             conn.rollback()
             return error(f"Minimum cash out is ₹{INSTANT_PAY_MIN:.0f}.", 409)
         fee = (balance * INSTANT_PAY_FEE_PCT / Decimal(100)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        pstatus = "paid" if PAYOUT_SIMULATE else "processing"
         cur.execute(
             """
-            INSERT INTO payouts (driver_id, method_id, kind, amount, fee, status)
-            VALUES (%s, %s, 'instant', %s, %s, 'processing') RETURNING id
+            INSERT INTO payouts (driver_id, method_id, kind, amount, fee, status, paid_at)
+            VALUES (%s, %s, 'instant', %s, %s, %s, CASE WHEN %s = 'paid' THEN NOW() END)
+            RETURNING id
             """,
-            (uid, method[0], balance, fee),
+            (uid, method[0], balance, fee, pstatus, pstatus),
         )
         payout_id = cur.fetchone()[0]
         cur.execute(
@@ -4766,9 +4781,140 @@ def driver_instant_payout(conn, uid):
             "fee": money(fee),
             "net": money(balance - fee),
             "method": method[1] + (f" ••{method[2]}" if method[2] else ""),
-            "status": "processing",
+            "status": pstatus,
         }
     )
+# ===========================================================================
+# PAYOUT METHOD (bank account) for cash out
+# ===========================================================================
+HOLDER_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z .'-]{2,59}$")
+BANK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .&'()\-]{1,59}$")
+ACCOUNT_NO_RE = re.compile(r"^\d{9,18}$")
+IFSC_RE = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
+
+
+def payout_fernet():
+    key = os.getenv("PAYOUT_ENC_KEY") or os.getenv("AADHAAR_ENC_KEY")
+    if not key:
+        raise ConfigError("PAYOUT_ENC_KEY is not configured.")
+    try:
+        return Fernet(key.encode())
+    except (ValueError, TypeError):
+        raise ConfigError("PAYOUT_ENC_KEY is invalid.")
+
+
+def payout_method_json(row):
+    # row = (id, provider_name, last4, holder_name, ifsc)
+    return {
+        "id": row[0],
+        "bank_name": row[1],
+        "last4": row[2] or "",
+        "holder_name": row[3] or "",
+        "ifsc": row[4] or "",
+        "label": row[1] + (f" ••{row[2]}" if row[2] else ""),
+    }
+
+
+@app.get("/api/driver/payout-method")
+@driver_only
+def driver_payout_method_get(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, provider_name, last4, holder_name, ifsc FROM payout_methods
+            WHERE driver_id = %s AND is_default AND is_active LIMIT 1
+            """,
+            (uid,),
+        )
+        row = cur.fetchone()
+    resp = jsonify({"ok": True, "method": payout_method_json(row) if row else None})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.put("/api/driver/payout-method")
+@driver_only
+def driver_payout_method_save(conn, uid):
+    data = body_dict()
+    holder = " ".join(str(data.get("holder_name") or "").split())
+    bank = " ".join(str(data.get("bank_name") or "").split())
+    account = re.sub(r"\s", "", str(data.get("account_number") or ""))
+    confirm = re.sub(r"\s", "", str(data.get("confirm_account_number") or ""))
+    ifsc = str(data.get("ifsc") or "").strip().upper()
+    password = str(data.get("password") or "")
+
+    errors = {}
+    if not HOLDER_NAME_RE.match(holder):
+        errors["holder_name"] = "Enter the name exactly as on your bank account"
+    if not BANK_NAME_RE.match(bank):
+        errors["bank_name"] = "Enter your bank name"
+    if not ACCOUNT_NO_RE.match(account):
+        errors["account_number"] = "Account number must be 9 to 18 digits"
+    elif confirm != account:
+        errors["confirm_account_number"] = "Account numbers do not match"
+    if not IFSC_RE.match(ifsc):
+        errors["ifsc"] = "Enter a valid IFSC, for example HDFC0001234"
+    if errors:
+        return field_errors_response("Please fix the highlighted fields.", errors)
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (7274030000000 + uid,))
+        cur.execute(
+            "SELECT id FROM payout_methods WHERE driver_id = %s AND is_default AND is_active FOR UPDATE",
+            (uid,),
+        )
+        existing = cur.fetchone()
+
+        if existing:
+            # changing bank details needs the account password
+            if onboarding_rate_limited("payoutpw", uid, 5):
+                conn.rollback()
+                return error("Too many attempts. Please wait a minute.", 429)
+            cur.execute("SELECT password_hash FROM app_users WHERE id = %s", (uid,))
+            ph = cur.fetchone()
+            if not password:
+                conn.rollback()
+                return field_errors_response(
+                    "Please fix the highlighted fields.",
+                    {"password": "Enter your password to change bank details"},
+                )
+            if not ph or not check_password_hash(ph[0], password):
+                conn.rollback()
+                return field_errors_response(
+                    "Please fix the highlighted fields.", {"password": "Incorrect password"}
+                )
+            # keep the old row for payout history, just switch it off
+            cur.execute(
+                "UPDATE payout_methods SET is_default = FALSE, is_active = FALSE "
+                "WHERE driver_id = %s AND is_default AND is_active",
+                (uid,),
+            )
+
+        cur.execute(
+            """
+            INSERT INTO payout_methods
+                (driver_id, method_type, provider_name, last4, holder_name, ifsc,
+                 account_enc, is_default, is_active)
+            VALUES (%s, 'bank', %s, %s, %s, %s, %s, TRUE, TRUE)
+            RETURNING id, provider_name, last4, holder_name, ifsc
+            """,
+            (uid, bank, account[-4:], holder, ifsc,
+             payout_fernet().encrypt(account.encode()).decode()),
+        )
+        row = cur.fetchone()
+        cur.execute(
+            "INSERT INTO notifications (user_id, kind, title, body) VALUES (%s, 'payout', %s, %s)",
+            (
+                uid,
+                "Bank account updated" if existing else "Bank account added",
+                f"{bank} ••{account[-4:]} is now your payout account.",
+            ),
+        )
+    conn.commit()
+    invalidate_driver_overview(uid)
+    return jsonify({"ok": True, "changed": bool(existing), "method": payout_method_json(row)})
+
+
 NEARBY_RADIUS_KM = max(0.5, min(float(os.getenv("NEARBY_RADIUS_KM") or "5"), 25.0))
 NEARBY_STALE_SECONDS = int(os.getenv("NEARBY_STALE_SECONDS") or "120")
 NEARBY_MAX_DRIVERS = int(os.getenv("NEARBY_MAX_DRIVERS") or "25")
@@ -5779,6 +5925,316 @@ def driver_trip_cancel(conn, uid, trip_code):
     invalidate_driver_overview(uid)
     _supply_back_online(uid, pos, ride_type)
     return jsonify({"ok": True, "status": "cancelled"})
+# ===========================================================================
+# PAYOUT SETTLE + UBER-STYLE EMAIL + PDF RECEIPT
+# ===========================================================================
+import base64
+from html import escape
+from io import BytesIO
+
+FRONTEND_URL = (os.getenv("FRONTEND_URL") or "https://vista-ridee.vercel.app").rstrip("/")
+
+
+def _ist_text(dt):
+    return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST") if dt else "-"
+
+
+def _rupees(v, symbol="₹"):
+    return f"{symbol}{float(v):,.2f}"
+
+
+def build_payout_pdf(p):
+    """PDF receipt as bytes. Uses 'Rs.' because built-in PDF fonts have no rupee glyph."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    grey = colors.HexColor("#6b6b6b")
+    line = colors.HexColor("#e5e5e5")
+    buf = BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm,
+        topMargin=16 * mm, bottomMargin=16 * mm,
+        title=f"Vistaride payout receipt {p['reference']}", author="Vistaride",
+    )
+    brand = ParagraphStyle("brand", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=colors.white)
+    title = ParagraphStyle("title", fontName="Helvetica-Bold", fontSize=18, leading=22)
+    muted = ParagraphStyle("muted", fontName="Helvetica", fontSize=10, leading=14, textColor=grey)
+    amount = ParagraphStyle("amount", fontName="Helvetica-Bold", fontSize=34, leading=40)
+
+    header = Table([[Paragraph("Vistaride", brand)]], colWidths=[doc.width])
+    header.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 14),
+        ("TOPPADDING", (0, 0), (-1, -1), 12),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+    ]))
+
+    fee_text = "Free" if float(p["fee"]) <= 0 else f"- {_rupees(p['fee'], 'Rs. ')}"
+    rows = [
+        ["Reference", p["reference"]],
+        ["Payout type", "Instant payout"],
+        ["Requested on", p["requested_at"]],
+        ["Paid on", p["paid_at"]],
+        ["Account holder", p["holder_name"] or "-"],
+        ["Bank", f"{p['bank_name']} ••{p['last4']}"],
+        ["IFSC", p["ifsc"] or "-"],
+        ["Amount", _rupees(p["amount"], "Rs. ")],
+        ["Instant transfer fee", fee_text],
+        ["Amount sent to you", _rupees(p["net"], "Rs. ")],
+    ]
+    table = Table(rows, colWidths=[doc.width * 0.42, doc.width * 0.58])
+    table.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica"),
+        ("FONTNAME", (1, 0), (1, -1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 10),
+        ("TEXTCOLOR", (0, 0), (0, -1), grey),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+        ("LINEBELOW", (0, 0), (-1, -2), 0.5, line),
+        ("LINEABOVE", (0, -1), (-1, -1), 1, colors.black),
+        ("FONTSIZE", (0, -1), (-1, -1), 12),
+        ("TOPPADDING", (0, 0), (-1, -1), 8),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+    ]))
+
+    doc.build([
+        header, Spacer(1, 14),
+        Paragraph("Payout receipt", title), Spacer(1, 4),
+        Paragraph(f"Hi {escape(p['driver_name'])}, your money has been sent to your bank account.", muted),
+        Spacer(1, 16),
+        Paragraph(_rupees(p["net"], "Rs. "), amount),
+        Paragraph("sent to your bank account", muted),
+        Spacer(1, 18), table, Spacer(1, 22),
+        Paragraph(
+            "This is a system generated receipt and does not need a signature. "
+            "Banks can take a little time to show the credit. "
+            f"Keep the reference {p['reference']} if you need help from Vistaride support.",
+            muted,
+        ),
+    ])
+    return buf.getvalue()
+
+
+def build_payout_email_html(p):
+    def row(label, value, bold=False, top=False):
+        border = "border-top:2px solid #000;" if top else "border-bottom:1px solid #eee;"
+        weight = "700" if bold else "500"
+        return (
+            f'<tr><td style="padding:12px 0;{border}color:#6b6b6b;font-size:14px">{escape(label)}</td>'
+            f'<td style="padding:12px 0;{border}text-align:right;font-size:14px;font-weight:{weight}">{value}</td></tr>'
+        )
+
+    fee_text = "Free" if float(p["fee"]) <= 0 else f"- {_rupees(p['fee'])}"
+    rows = "".join([
+        row("Reference", escape(p["reference"])),
+        row("Requested on", escape(p["requested_at"])),
+        row("Paid on", escape(p["paid_at"])),
+        row("Account holder", escape(p["holder_name"] or "-")),
+        row("Bank", escape(f"{p['bank_name']} ••{p['last4']}")),
+        row("Amount", _rupees(p["amount"])),
+        row("Instant transfer fee", fee_text),
+        row("You received", _rupees(p["net"]), bold=True, top=True),
+    ])
+    return f"""\
+<!doctype html>
+<html><body style="margin:0;padding:0;background:#f6f6f6;font-family:Helvetica,Arial,sans-serif;color:#000">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f6f6f6;padding:24px 0">
+<tr><td align="center">
+  <table role="presentation" width="560" cellspacing="0" cellpadding="0" style="max-width:560px;width:100%;background:#fff">
+    <tr><td style="background:#000;padding:20px 28px">
+      <span style="color:#fff;font-size:22px;font-weight:700;letter-spacing:.5px">Vistaride</span>
+    </td></tr>
+    <tr><td style="padding:32px 28px 8px">
+      <p style="margin:0 0 8px;font-size:15px;color:#6b6b6b">Hi {escape(p['driver_name'])},</p>
+      <h1 style="margin:0 0 4px;font-size:30px;line-height:36px">{_rupees(p['net'])} is on its way</h1>
+      <p style="margin:0;font-size:15px;color:#6b6b6b">
+        We sent your payout to {escape(p['bank_name'])} ••{escape(p['last4'])}.
+      </p>
+    </td></tr>
+    <tr><td style="padding:20px 28px 8px">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0">{rows}</table>
+    </td></tr>
+    <tr><td style="padding:20px 28px 8px">
+      <a href="{FRONTEND_URL}/driver/overview"
+         style="display:inline-block;background:#000;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:14px 26px;border-radius:8px">
+        View your earnings
+      </a>
+    </td></tr>
+    <tr><td style="padding:16px 28px 0">
+      <p style="margin:0;font-size:13px;color:#6b6b6b">
+        Your receipt is attached to this email as a PDF. Banks can take a little time to show the credit.
+      </p>
+    </td></tr>
+    <tr><td style="padding:24px 28px 32px">
+      <p style="margin:0;font-size:12px;color:#9a9a9a;border-top:1px solid #eee;padding-top:16px">
+        You received this email because a payout was made from your Vistaride driver account.
+        If you did not request it, contact Vistaride support right away.
+      </p>
+    </td></tr>
+  </table>
+</td></tr>
+</table>
+</body></html>"""
+
+
+def send_payout_email(to_email, p):
+    """Runs in a background thread. Never raises: a mail problem must not affect the payout."""
+    try:
+        api_key = os.getenv("RESEND_API_KEY")
+        sender = os.getenv("RESEND_FROM") or "Vistaride <onboarding@resend.dev>"
+        if not api_key:
+            log.warning("payout email: RESEND_API_KEY is not configured, skipping")
+            return
+        pdf = build_payout_pdf(p)
+        res = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "from": sender,
+                "to": [to_email],
+                "subject": f"Your Vistaride payout of {_rupees(p['net'])} has been sent",
+                "html": build_payout_email_html(p),
+                "attachments": [
+                    {
+                        "filename": f"Vistaride-payout-{p['reference']}.pdf",
+                        "content": base64.b64encode(pdf).decode(),
+                    }
+                ],
+            },
+            timeout=20,
+        )
+        log.debug("payout email: status=%s body=%s", res.status_code, res.text[:300])
+        res.raise_for_status()
+    except Exception:
+        log.exception("payout email: failed to send")
+
+
+PAYOUT_SETTLE_DELAY_MIN = int(os.getenv("PAYOUT_SETTLE_DELAY_MIN") or "10")
+PAYOUT_SETTLE_BATCH = int(os.getenv("PAYOUT_SETTLE_BATCH") or "50")
+
+
+def settle_payout(conn, payout_id, result):
+    """
+    Marks one 'processing' payout as paid/failed inside the caller's transaction.
+    Returns (driver_id, mail) where mail is (email, data) or None.
+    Raises LookupError if the payout is missing or already settled.
+    The caller must commit.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT driver_id, amount, fee, created_at, method_id FROM payouts "
+            "WHERE id = %s AND status = 'processing' FOR UPDATE",
+            (payout_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise LookupError(payout_id)
+        driver_id, amount, fee, created_at, method_id = row
+
+        cur.execute(
+            "UPDATE payouts SET status = %s, paid_at = CASE WHEN %s = 'paid' THEN NOW() END "
+            "WHERE id = %s RETURNING paid_at",
+            (result, result, payout_id),
+        )
+        paid_at = cur.fetchone()[0]
+
+        if result == "failed":
+            cur.execute(
+                "INSERT INTO wallet_ledger (driver_id, entry_type, amount, payout_id) "
+                "VALUES (%s, 'adjustment', %s, %s)",
+                (driver_id, amount, payout_id),
+            )
+
+        cur.execute(
+            """
+            SELECT COALESCE(NULLIF(dp.full_name, ''), u.username), u.email,
+                   pm.provider_name, pm.last4, pm.holder_name, pm.ifsc
+            FROM app_users u
+            LEFT JOIN driver_profile dp ON dp.user_id = u.id
+            LEFT JOIN payout_methods pm ON pm.id = %s
+            WHERE u.id = %s
+            """,
+            (method_id, driver_id),
+        )
+        info = cur.fetchone()
+
+        cur.execute(
+            "INSERT INTO notifications (user_id, kind, title, body) VALUES (%s, 'payout', %s, %s)",
+            (
+                driver_id,
+                "Payout sent" if result == "paid" else "Payout failed",
+                f"₹{amount} has been sent to your bank account."
+                if result == "paid"
+                else f"₹{amount} was returned to your balance. Please check your bank details.",
+            ),
+        )
+
+    mail = None
+    if result == "paid" and info and info[1]:
+        mail = (
+            info[1],
+            {
+                "reference": f"VRP{payout_id:08d}",
+                "driver_name": info[0] or "Driver",
+                "amount": amount,
+                "fee": fee,
+                "net": amount - fee,
+                "requested_at": _ist_text(created_at),
+                "paid_at": _ist_text(paid_at),
+                "bank_name": info[2] or "Bank account",
+                "last4": info[3] or "",
+                "holder_name": info[4] or "",
+                "ifsc": info[5] or "",
+            },
+        )
+    return driver_id, mail
+
+
+@app.route("/api/payouts/settle-due", methods=["GET", "POST"])
+def payout_settle_due():
+    """Cron target (no auth): marks every payout 'processing' for N+ minutes as paid and emails the driver."""
+    conn = None
+    settled, skipped = [], 0
+    try:
+        conn = db_connect()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM payouts
+                WHERE status = 'processing' AND created_at < NOW() - make_interval(mins => %s)
+                ORDER BY id LIMIT %s
+                """,
+                (PAYOUT_SETTLE_DELAY_MIN, PAYOUT_SETTLE_BATCH),
+            )
+            ids = [r[0] for r in cur.fetchall()]
+        conn.rollback()  # end the read transaction before the per-payout ones
+
+        for pid in ids:
+            try:
+                driver_id, mail = settle_payout(conn, pid, "paid")
+                conn.commit()
+            except LookupError:   # another run settled it first
+                conn.rollback()
+                skipped += 1
+                continue
+            except Exception:
+                conn.rollback()
+                log.exception("settle-due: payout %s failed", pid)
+                skipped += 1
+                continue
+            invalidate_driver_overview(driver_id)
+            if mail:
+                _pool.submit(send_payout_email, mail[0], mail[1])
+            settled.append(pid)
+        return jsonify({"ok": True, "settled": settled, "skipped": skipped})
+    except Exception:
+        log.exception("settle-due failed")
+        return error("Could not run settlement.", 500)
+    finally:
+        if conn:
+            conn.close()
 init_db()
 
 if __name__ == "__main__":

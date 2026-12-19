@@ -185,6 +185,34 @@ const getPosition = () =>
     )
   })
 
+const emptyBank = {
+  holder_name: '',
+  bank_name: '',
+  account_number: '',
+  confirm_account_number: '',
+  ifsc: '',
+  password: '',
+}
+
+const BANKS = [
+  'State Bank of India', 'HDFC Bank', 'ICICI Bank', 'Axis Bank', 'Kotak Mahindra Bank',
+  'Punjab National Bank', 'Bank of Baroda', 'Canara Bank', 'Union Bank of India',
+  'IndusInd Bank', 'Yes Bank', 'IDFC FIRST Bank', 'Bank of India', 'Indian Bank',
+  'Central Bank of India', 'UCO Bank', 'Federal Bank',
+]
+
+const validateBank = (f, mode) => {
+  const e = {}
+  if (!/^[A-Za-z][A-Za-z .'-]{2,59}$/.test(f.holder_name.trim())) e.holder_name = 'Enter the name exactly as on your bank account'
+  if (f.bank_name.trim().length < 2) e.bank_name = 'Enter your bank name'
+  const acc = f.account_number.replace(/\s/g, '')
+  if (!/^\d{9,18}$/.test(acc)) e.account_number = 'Account number must be 9 to 18 digits'
+  else if (f.confirm_account_number.replace(/\s/g, '') !== acc) e.confirm_account_number = 'Account numbers do not match'
+  if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(f.ifsc.trim().toUpperCase())) e.ifsc = 'Enter a valid IFSC, for example HDFC0001234'
+  if (mode === 'edit' && !f.password) e.password = 'Enter your password to change bank details'
+  return e
+}
+
 const StatusCard = ({ className, driver, vehicle, busy, onToggle }) => {
   const online = driver.status !== 'offline'
   const onTrip = driver.status === 'on_trip'
@@ -254,6 +282,14 @@ const Driver_overviewpage = () => {
   const [toast, setToast] = useState('')
   const [dismissed, setDismissed] = useState(false)
   const alive = useRef(true)
+  // cash out + bank modal
+  const [cashModal, setCashModal] = useState(null) // null | 'confirm' | 'bank'
+  const [cashError, setCashError] = useState('')
+  const [bankMode, setBankMode] = useState('add') // 'add' | 'edit'
+  const [bankForm, setBankForm] = useState(emptyBank)
+  const [bankErrors, setBankErrors] = useState({})
+  const [bankSaving, setBankSaving] = useState(false)
+  const continueCash = useRef(false)
 
   const load = useCallback(async (refresh = false) => {
     try {
@@ -428,18 +464,102 @@ const Driver_overviewpage = () => {
     }
   }
 
+  const bf = (k) => ({
+    value: bankForm[k],
+    onChange: (e) => setBankForm((f) => ({ ...f, [k]: e.target.value })),
+  })
+
+  const openBankModal = (mode, thenCashOut) => {
+    const m = data && data.instant_pay.method
+    const edit = mode === 'edit' && m
+    continueCash.current = thenCashOut
+    setBankMode(mode)
+    setBankErrors({})
+    setBankForm({
+      ...emptyBank,
+      holder_name: edit ? m.holder_name : data ? data.driver.name : '',
+      bank_name: edit ? m.bank_name : '',
+      ifsc: edit ? m.ifsc : '',
+    })
+    setCashModal('bank')
+  }
+
+  const closeModal = () => {
+    continueCash.current = false
+    setBankForm(emptyBank)
+    setCashError('')
+    setCashModal(null)
+  }
+
+  // Cash Out button: no bank yet -> add bank; otherwise -> confirm modal
+  const openCashOut = () => {
+    if (!data || cashing) return
+    const p = data.instant_pay
+    if (!p.method) {
+      openBankModal('add', true)
+      return
+    }
+    if (p.available < p.min_amount) {
+      setToast(`Minimum cash out is ${inr(p.min_amount, 0)}.`)
+      return
+    }
+    setCashError('')
+    setCashModal('confirm')
+  }
+
+  const saveBank = async () => {
+    if (bankSaving) return
+    const errs = validateBank(bankForm, bankMode)
+    setBankErrors(errs)
+    if (Object.keys(errs).length) return
+    setBankSaving(true)
+    try {
+      const res = await call('/api/driver/payout-method', {
+        method: 'PUT',
+        body: {
+          holder_name: bankForm.holder_name.trim(),
+          bank_name: bankForm.bank_name.trim(),
+          account_number: bankForm.account_number.replace(/\s/g, ''),
+          confirm_account_number: bankForm.confirm_account_number.replace(/\s/g, ''),
+          ifsc: bankForm.ifsc.trim().toUpperCase(),
+          password: bankForm.password,
+        },
+      })
+      if (!res || res.ok === false) throw new Error((res && res.error) || 'Could not save your bank account.')
+      const p = data.instant_pay
+      const goCash = continueCash.current
+      const wasEdit = bankMode === 'edit'
+      continueCash.current = false
+      setBankForm(emptyBank)
+      setCashModal(null)
+      await load(true)
+      if (goCash && p.available >= p.min_amount) {
+        setCashError('')
+        setCashModal('confirm')
+      } else if (goCash) {
+        setToast(`Bank account saved. Minimum cash out is ${inr(p.min_amount, 0)}.`)
+      } else {
+        setToast(wasEdit ? 'Bank account updated.' : 'Bank account saved.')
+      }
+    } catch (e) {
+      setBankErrors({ form: e.message || 'Could not save your bank account.' })
+    } finally {
+      setBankSaving(false)
+    }
+  }
+
   const cashOut = async () => {
     if (!data || cashing || !data.instant_pay.can_cash_out) return
-    const pay = data.instant_pay
-    if (!window.confirm(`Transfer ${inr(pay.available)} to ${pay.method.label}?`)) return
     setCashing(true)
+    setCashError('')
     try {
       const res = await call('/api/driver/payouts/instant', { method: 'POST', body: {} })
       if (!res || res.ok === false) throw new Error((res && res.error) || 'Could not process your cash out.')
+      setCashModal(null)
       setToast(`${inr(res.net)} is on its way to ${res.method}.`)
       await load(true)
     } catch (e) {
-      setToast(e.message || 'Could not process your cash out.')
+      setCashError(e.message || 'Could not process your cash out.')
     } finally {
       setCashing(false)
     }
@@ -565,8 +685,8 @@ const Driver_overviewpage = () => {
                     <button
                       type="button"
                       className="dov-btn"
-                      disabled={!data.instant_pay.can_cash_out || cashing}
-                      onClick={cashOut}
+                      disabled={cashing}
+                      onClick={openCashOut}
                     >
                       {cashing ? 'Processing…' : 'Cash Out'}
                     </button>
@@ -738,22 +858,26 @@ const Driver_overviewpage = () => {
                     <p className="dov-muted">
                       {data.instant_pay.method
                         ? `Transfer to ${data.instant_pay.method.label}`
-                        : 'Add a bank account or UPI ID to cash out'}
+                        : 'Add a bank account to cash out'}
                     </p>
                     <button
                       type="button"
                       className="dov-btn dov-btn-block"
-                      disabled={!data.instant_pay.can_cash_out || cashing}
-                      onClick={cashOut}
+                      disabled={cashing}
+                      onClick={openCashOut}
                     >
-                      {cashing ? 'Processing…' : 'Cash Out Now'}
+                      {cashing
+                        ? 'Processing…'
+                        : data.instant_pay.method
+                        ? 'Cash Out Now'
+                        : 'Add Bank Account'}
                     </button>
-                    {!data.instant_pay.can_cash_out && data.instant_pay.method && (
+                    {data.instant_pay.method && data.instant_pay.available < data.instant_pay.min_amount && (
                       <p className="dov-hint">Minimum cash out is {inr(data.instant_pay.min_amount, 0)}.</p>
                     )}
-                    {!data.instant_pay.method && (
-                      <button type="button" className="dov-link dov-mt" onClick={() => navigate('/driver/banking')}>
-                        Add payout method
+                    {data.instant_pay.method && (
+                      <button type="button" className="dov-link dov-mt" onClick={() => openBankModal('edit', false)}>
+                        Change bank account
                       </button>
                     )}
                     <p className="dov-muted dov-mt">
@@ -826,6 +950,162 @@ const Driver_overviewpage = () => {
           onNotice={setToast}
         />
       )}
+      {/* ===== CASH OUT CONFIRM MODAL ===== */}
+      {cashModal === 'confirm' && data && data.instant_pay.method && (
+        <div className="dov-modal-backdrop" onClick={() => !cashing && closeModal()}>
+          <div
+            className="dov-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dov-cash-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="dov-modal-head">
+              <h3 id="dov-cash-title">Cash out</h3>
+              <button type="button" className="dov-modal-x" aria-label="Close" disabled={cashing} onClick={closeModal}>
+                ×
+              </button>
+            </div>
+
+            <p className="dov-modal-amount">{inr(data.instant_pay.available)}</p>
+            <p className="dov-muted">Available balance</p>
+
+            <div className="dov-modal-account">
+              <span className="dov-bank-ico">
+                <Icon name="bank" size={20} />
+              </span>
+              <div className="dov-modal-account-text">
+                <strong>{data.instant_pay.method.bank_name}</strong>
+                <span>
+                  {data.instant_pay.method.holder_name ? `${data.instant_pay.method.holder_name} • ` : ''}
+                  ••{data.instant_pay.method.last4}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="dov-link"
+                disabled={cashing}
+                onClick={() => openBankModal('edit', true)}
+              >
+                Change
+              </button>
+            </div>
+
+            <div className="dov-modal-rows">
+              <div>
+                <span>Amount</span>
+                <span>{inr(data.instant_pay.available)}</span>
+              </div>
+              <div>
+                <span>Instant transfer fee</span>
+                <span>{data.instant_pay.fee > 0 ? `- ${inr(data.instant_pay.fee)}` : 'Free'}</span>
+              </div>
+              <div className="dov-modal-total">
+                <span>You receive</span>
+                <span>{inr(data.instant_pay.available - data.instant_pay.fee)}</span>
+              </div>
+            </div>
+
+            {cashError && <div className="dov-inline-error">{cashError}</div>}
+
+            <button type="button" className="dov-btn dov-btn-block" disabled={cashing} onClick={cashOut}>
+              {cashing ? 'Processing…' : `Cash out ${inr(data.instant_pay.available - data.instant_pay.fee)}`}
+            </button>
+            <p className="dov-hint">The transfer cannot be cancelled once you confirm.</p>
+          </div>
+        </div>
+      )}
+
+      {/* ===== ADD / CHANGE BANK ACCOUNT MODAL ===== */}
+      {cashModal === 'bank' && (
+        <div className="dov-modal-backdrop" onClick={() => !bankSaving && closeModal()}>
+          <div
+            className="dov-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="dov-bank-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="dov-modal-head">
+              <h3 id="dov-bank-title">{bankMode === 'edit' ? 'Change bank account' : 'Add bank account'}</h3>
+              <button type="button" className="dov-modal-x" aria-label="Close" disabled={bankSaving} onClick={closeModal}>
+                ×
+              </button>
+            </div>
+            <p className="dov-muted">
+              {bankMode === 'edit'
+                ? 'Your earnings will be sent to the new account from now on.'
+                : 'Add the bank account where you want to receive your earnings.'}
+            </p>
+
+            <div className="dov-field">
+              <label htmlFor="bk-name">Account holder name</label>
+              <input id="bk-name" type="text" autoComplete="off" {...bf('holder_name')} />
+              {bankErrors.holder_name && <span className="dov-field-err">{bankErrors.holder_name}</span>}
+            </div>
+
+            <div className="dov-field">
+              <label htmlFor="bk-bank">Bank name</label>
+              <input id="bk-bank" type="text" list="dov-banks" autoComplete="off" {...bf('bank_name')} />
+              <datalist id="dov-banks">
+                {BANKS.map((b) => (
+                  <option key={b} value={b} />
+                ))}
+              </datalist>
+              {bankErrors.bank_name && <span className="dov-field-err">{bankErrors.bank_name}</span>}
+            </div>
+
+            <div className="dov-field">
+              <label htmlFor="bk-acc">Account number</label>
+              <input id="bk-acc" type="password" inputMode="numeric" autoComplete="off" {...bf('account_number')} />
+              {bankErrors.account_number && <span className="dov-field-err">{bankErrors.account_number}</span>}
+            </div>
+
+            <div className="dov-field">
+              <label htmlFor="bk-acc2">Confirm account number</label>
+              <input id="bk-acc2" type="text" inputMode="numeric" autoComplete="off" {...bf('confirm_account_number')} />
+              {bankErrors.confirm_account_number && (
+                <span className="dov-field-err">{bankErrors.confirm_account_number}</span>
+              )}
+            </div>
+
+            <div className="dov-field">
+              <label htmlFor="bk-ifsc">IFSC code</label>
+              <input
+                id="bk-ifsc"
+                type="text"
+                maxLength={11}
+                autoComplete="off"
+                style={{ textTransform: 'uppercase' }}
+                value={bankForm.ifsc}
+                onChange={(e) => setBankForm((f) => ({ ...f, ifsc: e.target.value.toUpperCase() }))}
+              />
+              {bankErrors.ifsc && <span className="dov-field-err">{bankErrors.ifsc}</span>}
+            </div>
+
+            {bankMode === 'edit' && (
+              <div className="dov-field">
+                <label htmlFor="bk-pw">Your account password</label>
+                <input id="bk-pw" type="password" autoComplete="current-password" {...bf('password')} />
+                {bankErrors.password && <span className="dov-field-err">{bankErrors.password}</span>}
+                <span className="dov-hint">Needed to protect your earnings when changing bank details.</span>
+              </div>
+            )}
+
+            {bankErrors.form && <div className="dov-inline-error">{bankErrors.form}</div>}
+
+            <div className="dov-modal-actions">
+              <button type="button" className="dov-btn-outline" disabled={bankSaving} onClick={closeModal}>
+                Cancel
+              </button>
+              <button type="button" className="dov-btn" disabled={bankSaving} onClick={saveBank}>
+                {bankSaving ? 'Saving…' : bankMode === 'edit' ? 'Save changes' : 'Save bank account'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {toast && (
         <div className="dov-toast" role="status">
           {toast}
