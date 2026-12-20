@@ -4316,6 +4316,545 @@ def logout():
     except Exception:
         log.exception("logout: could not delete session")
     return jsonify({"ok": True})
+STATEMENT_AUTO_SETTLE_DAYS = int(os.getenv("STATEMENT_AUTO_SETTLE_DAYS") or "2")
+STATEMENT_WEEKS_BACK = 52
+
+
+def parse_iso_date(raw):
+    try:
+        return date.fromisoformat(str(raw or "").strip())
+    except ValueError:
+        return None
+
+
+def monday_of(d):
+    return d - timedelta(days=d.weekday())
+
+
+def week_label(ws):
+    we = ws + timedelta(days=6)
+    return f"{ws:%d %b} – {we:%d %b %Y}"
+
+
+def week_bounds(ws):
+    start = datetime(ws.year, ws.month, ws.day, tzinfo=IST)
+    return start, start + timedelta(days=7)
+
+
+def blank_week():
+    return {
+        "trips": 0, "fares": Decimal(0), "tips": Decimal(0), "surge": Decimal(0),
+        "tolls": Decimal(0), "fees": Decimal(0), "bonus": Decimal(0),
+    }
+
+
+def finalize_week(w):
+    promos = w["surge"] + w["bonus"]
+    gross = w["fares"] + w["tips"] + promos + w["tolls"]
+    return {
+        "trips": int(w["trips"]),
+        "fares": money(w["fares"]),
+        "tips": money(w["tips"]),
+        "promos": money(promos),
+        "tolls": money(w["tolls"]),
+        "gross": money(gross),
+        "fees": money(w["fees"]),
+        "net": money(gross - w["fees"]),
+    }
+
+
+def weekly_aggregates(cur, uid, d_from, d_to):
+    out = {}
+    cur.execute(
+        """
+        SELECT date_trunc('week', completed_at AT TIME ZONE 'Asia/Kolkata')::date,
+               COUNT(*),
+               COALESCE(SUM(base_fare + distance_time_fare), 0),
+               COALESCE(SUM(tip), 0),
+               COALESCE(SUM(surge_amount), 0),
+               COALESCE(SUM(toll), 0),
+               COALESCE(SUM(service_fee), 0)
+        FROM trips
+        WHERE driver_id = %s AND status = 'completed'
+          AND (completed_at AT TIME ZONE 'Asia/Kolkata') >= %s
+          AND (completed_at AT TIME ZONE 'Asia/Kolkata') < %s
+        GROUP BY 1
+        """,
+        (uid, d_from, d_to),
+    )
+    for ws, trips, fares, tips, surge, tolls, fees in cur.fetchall():
+        w = blank_week()
+        w.update(trips=trips, fares=fares, tips=tips, surge=surge, tolls=tolls, fees=fees)
+        out[ws] = w
+    cur.execute(
+        """
+        SELECT date_trunc('week', created_at AT TIME ZONE 'Asia/Kolkata')::date,
+               COALESCE(SUM(amount), 0)
+        FROM wallet_ledger
+        WHERE driver_id = %s AND entry_type = 'bonus'
+          AND (created_at AT TIME ZONE 'Asia/Kolkata') >= %s
+          AND (created_at AT TIME ZONE 'Asia/Kolkata') < %s
+        GROUP BY 1
+        """,
+        (uid, d_from, d_to),
+    )
+    for ws, bonus in cur.fetchall():
+        out.setdefault(ws, blank_week())["bonus"] = bonus
+    return out
+
+
+def online_seconds_by_week(cur, uid, week_starts):
+    if not week_starts:
+        return {}
+    cur.execute(
+        """
+        SELECT d.ws,
+               COALESCE(SUM(CASE WHEN s.id IS NULL THEN 0 ELSE GREATEST(EXTRACT(EPOCH FROM (
+                   LEAST(COALESCE(s.ended_at, NOW()), w.wend) - GREATEST(s.started_at, w.wstart))), 0) END), 0)
+        FROM unnest(%s::date[]) AS d(ws)
+        CROSS JOIN LATERAL (
+            SELECT d.ws::timestamp AT TIME ZONE 'Asia/Kolkata' AS wstart,
+                   (d.ws + 7)::timestamp AT TIME ZONE 'Asia/Kolkata' AS wend
+        ) w
+        LEFT JOIN driver_online_sessions s
+               ON s.driver_id = %s AND s.started_at < w.wend AND COALESCE(s.ended_at, NOW()) > w.wstart
+        GROUP BY d.ws
+        """,
+        (list(week_starts), uid),
+    )
+    return {r[0]: int(float(r[1] or 0)) for r in cur.fetchall()}
+
+
+def weekly_payout_status(cur, uid, d_from, d_to):
+    cur.execute(
+        """
+        SELECT period_start, status FROM payouts
+        WHERE driver_id = %s AND kind = 'weekly' AND period_start >= %s AND period_start < %s
+        ORDER BY created_at
+        """,
+        (uid, d_from, d_to),
+    )
+    return {r[0]: r[1] for r in cur.fetchall()}
+
+
+def statement_status(ws, cur_ws, today, payout_status):
+    if payout_status:
+        return payout_status
+    if ws >= cur_ws:
+        return "processing"
+    ended = ws + timedelta(days=7)
+    return "paid" if (today - ended).days >= STATEMENT_AUTO_SETTLE_DAYS else "processing"
+
+
+@app.get("/api/driver/earnings/summary")
+@driver_only
+def driver_earnings_summary(conn, uid):
+    today = datetime.now(IST).date()
+    cur_ws = monday_of(today)
+    oldest = cur_ws - timedelta(weeks=STATEMENT_WEEKS_BACK)
+    ws = monday_of(parse_iso_date(request.args.get("week_start")) or cur_ws)
+    ws = max(oldest, min(ws, cur_ws))
+    month_start = today.replace(day=1)
+    month_end = (month_start + timedelta(days=32)).replace(day=1)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT COALESCE(NULLIF(p.full_name, ''), u.username)
+            FROM app_users u LEFT JOIN driver_profile p ON p.user_id = u.id
+            WHERE u.id = %s
+            """,
+            (uid,),
+        )
+        row = cur.fetchone()
+        driver_name = (row[0] if row else "") or "Driver"
+
+        aggs = weekly_aggregates(cur, uid, oldest, cur_ws + timedelta(days=7))
+        aggs.setdefault(cur_ws, blank_week())
+        aggs.setdefault(ws, blank_week())
+
+        selected = finalize_week(aggs[ws])
+        current = finalize_week(aggs[cur_ws])
+        secs = online_seconds_by_week(cur, uid, [ws]).get(ws, 0)
+        statuses = weekly_payout_status(cur, uid, oldest, cur_ws + timedelta(days=7))
+        sel_status = statement_status(ws, cur_ws, today, statuses.get(ws))
+
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(driver_payout), 0) FROM trips
+            WHERE driver_id = %s AND status = 'completed'
+              AND (completed_at AT TIME ZONE 'Asia/Kolkata') >= %s
+              AND (completed_at AT TIME ZONE 'Asia/Kolkata') < %s
+            """,
+            (uid, month_start, month_end),
+        )
+        month_total = cur.fetchone()[0]
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger
+            WHERE driver_id = %s AND entry_type = 'bonus'
+              AND (created_at AT TIME ZONE 'Asia/Kolkata') >= %s
+              AND (created_at AT TIME ZONE 'Asia/Kolkata') < %s
+            """,
+            (uid, month_start, month_end),
+        )
+        month_total += cur.fetchone()[0]
+        month_statements = sum(
+            1 for w in aggs
+            if w.year == today.year and w.month == today.month
+            and w + timedelta(days=6) < today and aggs[w]["trips"] > 0
+        )
+
+        cur.execute(
+            """
+            SELECT amount, fee, status, COALESCE(paid_at, created_at)
+            FROM payouts WHERE driver_id = %s ORDER BY created_at DESC LIMIT 1
+            """,
+            (uid,),
+        )
+        last = cur.fetchone()
+
+        cur.execute("SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger WHERE driver_id = %s", (uid,))
+        balance = Decimal(cur.fetchone()[0])
+
+        cur.execute(
+            """
+            SELECT id, provider_name, last4, holder_name, ifsc FROM payout_methods
+            WHERE driver_id = %s AND is_default AND is_active LIMIT 1
+            """,
+            (uid,),
+        )
+        method_row = cur.fetchone()
+
+        cur.execute(
+            "SELECT COUNT(*) FROM tax_documents WHERE driver_id = %s AND tax_year = %s",
+            (uid, str(today.year)),
+        )
+        tax_docs = int(cur.fetchone()[0])
+
+    method = payout_method_json(method_row) if method_row else None
+    available = max(balance, Decimal(0))
+    fee = (available * INSTANT_PAY_FEE_PCT / Decimal(100)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    hours = secs / 3600.0
+    week_options = sorted(aggs.keys(), reverse=True)
+
+    resp = jsonify(
+        {
+            "ok": True,
+            "driver_name": driver_name,
+            "selected": {
+                "week_start": ws.isoformat(),
+                "week_end": (ws + timedelta(days=6)).isoformat(),
+                "label": week_label(ws),
+                "is_current": ws == cur_ws,
+                "payout_date": (ws + timedelta(days=7)).isoformat(),
+                "status": sel_status,
+                "online_seconds": secs,
+                "goal_hours": DRIVER_WEEKLY_ONLINE_GOAL_HOURS,
+                "progress_pct": min(100, round(100.0 * hours / DRIVER_WEEKLY_ONLINE_GOAL_HOURS)),
+                "trips_per_hour": round(selected["trips"] / hours, 1) if hours > 0 else None,
+                **selected,
+            },
+            "weeks": [
+                {"week_start": w.isoformat(), "label": week_label(w), "is_current": w == cur_ws}
+                for w in week_options
+            ],
+            "next_payout": {
+                "amount": current["net"],
+                "status": "processing",
+                "date": (cur_ws + timedelta(days=7)).isoformat(),
+            },
+            "month": {
+                "label": today.strftime("%b"),
+                "earnings": money(month_total),
+                "statements": month_statements,
+            },
+            "last_payout": (
+                {
+                    "amount": money(last[0] - last[1]),
+                    "status": last[2],
+                    "at": last[3].isoformat() if last[3] else None,
+                }
+                if last
+                else None
+            ),
+            "instant_pay": {
+                "available": money(available),
+                "min_amount": money(INSTANT_PAY_MIN),
+                "fee": money(fee),
+                "fee_pct": float(INSTANT_PAY_FEE_PCT),
+                "can_cash_out": method is not None and available >= INSTANT_PAY_MIN,
+            },
+            "payout_method": method,
+            "tax": {
+                "year": today.year,
+                "title": f"{today.year} Annual Tax Summary (Form 16A)",
+                "available_on": f"January {today.year + 1}",
+                "monthly_available": tax_docs > 0,
+            },
+        }
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/driver/earnings/statements")
+@driver_only
+def driver_earnings_statements(conn, uid):
+    today = datetime.now(IST).date()
+    cur_ws = monday_of(today)
+    try:
+        year = int(request.args.get("year") or today.year)
+    except ValueError:
+        year = today.year
+    year = max(2000, min(year, today.year))
+    try:
+        page = max(1, int(request.args.get("page") or 1))
+    except ValueError:
+        page = 1
+    try:
+        per_page = max(1, min(int(request.args.get("per_page") or 5), 50))
+    except ValueError:
+        per_page = 5
+    q = (request.args.get("q") or "").strip().lower()[:60]
+
+    with conn.cursor() as cur:
+        aggs = weekly_aggregates(
+            cur, uid, date(year, 1, 1) - timedelta(days=7), date(year + 1, 1, 1) + timedelta(days=7)
+        )
+        if year == today.year:
+            aggs.setdefault(cur_ws, blank_week())
+        statuses = weekly_payout_status(cur, uid, date(year, 1, 1), date(year + 1, 1, 1))
+        cur.execute(
+            "SELECT MIN(completed_at) FROM trips WHERE driver_id = %s AND status = 'completed'",
+            (uid,),
+        )
+        first = cur.fetchone()[0]
+
+    rows = []
+    for w in sorted((w for w in aggs if w.year == year), reverse=True):
+        status = statement_status(w, cur_ws, today, statuses.get(w))
+        label = week_label(w)
+        if q and q not in f"{label} {status}".lower():
+            continue
+        rows.append((w, label, status))
+
+    total = len(rows)
+    pages = max(1, math.ceil(total / per_page))
+    page = min(page, pages)
+    chunk = rows[(page - 1) * per_page: page * per_page]
+
+    with conn.cursor() as cur:
+        secs = online_seconds_by_week(cur, uid, [r[0] for r in chunk])
+
+    items = []
+    for w, label, status in chunk:
+        fin = finalize_week(aggs[w])
+        items.append(
+            {
+                "week_start": w.isoformat(),
+                "label": label,
+                "trips": fin["trips"],
+                "online_seconds": secs.get(w, 0),
+                "net": fin["net"],
+                "status": status,
+            }
+        )
+
+    first_year = first.astimezone(IST).year if first else today.year
+    resp = jsonify(
+        {
+            "ok": True,
+            "year": year,
+            "years": list(range(today.year, min(first_year, today.year) - 1, -1)),
+            "total": total,
+            "page": page,
+            "per_page": per_page,
+            "pages": pages,
+            "items": items,
+        }
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def build_statement_pdf(s):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    grey = colors.HexColor("#6b6b6b")
+    line = colors.HexColor("#e5e5e5")
+    buf = BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
+        topMargin=14 * mm, bottomMargin=14 * mm,
+        title=f"Vistaride earnings statement {s['label']}", author="Vistaride",
+    )
+    brand = ParagraphStyle("brand", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=colors.white)
+    title = ParagraphStyle("title", fontName="Helvetica-Bold", fontSize=18, leading=22)
+    muted = ParagraphStyle("muted", fontName="Helvetica", fontSize=10, leading=14, textColor=grey)
+    h2 = ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=12, leading=16)
+
+    header = Table([[Paragraph("Vistaride", brand)]], colWidths=[doc.width])
+    header.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 14),
+        ("TOPPADDING", (0, 0), (-1, -1), 12),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+    ]))
+
+    def kv_table(rows, bold_last=False):
+        t = Table(rows, colWidths=[doc.width * 0.55, doc.width * 0.45])
+        style = [
+            ("FONTNAME", (0, 0), (0, -1), "Helvetica"),
+            ("FONTNAME", (1, 0), (1, -1), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 10),
+            ("TEXTCOLOR", (0, 0), (0, -1), grey),
+            ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+            ("LINEBELOW", (0, 0), (-1, -2), 0.5, line),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ]
+        if bold_last:
+            style += [("LINEABOVE", (0, -1), (-1, -1), 1, colors.black), ("FONTSIZE", (0, -1), (-1, -1), 12)]
+        t.setStyle(TableStyle(style))
+        return t
+
+    hours = s["online_seconds"] // 3600
+    minutes = (s["online_seconds"] % 3600) // 60
+    b = s["breakdown"]
+    info = kv_table([
+        ["Statement period", s["label"]],
+        ["Driver", s["driver_name"]],
+        ["Completed trips", str(b["trips"])],
+        ["Time online", f"{hours}h {minutes:02d}m"],
+        ["Payout status", s["status"].capitalize()],
+        ["Payout account", s["method_label"]],
+    ])
+    breakdown = kv_table([
+        ["Trip fares", _rupees(b["fares"], "Rs. ")],
+        ["Rider tips", _rupees(b["tips"], "Rs. ")],
+        ["Promotions and incentives", _rupees(b["promos"], "Rs. ")],
+        ["Tolls and surcharges", _rupees(b["tolls"], "Rs. ")],
+        ["Gross earnings", _rupees(b["gross"], "Rs. ")],
+        ["Platform fees and deductions", f"- {_rupees(b['fees'], 'Rs. ')}"],
+        ["Net earnings", _rupees(b["net"], "Rs. ")],
+    ], bold_last=True)
+
+    story = [
+        header, Spacer(1, 14),
+        Paragraph("Earnings statement", title), Spacer(1, 4),
+        Paragraph(f"Weekly statement for {escape(s['driver_name'])}", muted),
+        Spacer(1, 14), info, Spacer(1, 16),
+        Paragraph("Earnings breakdown", h2), Spacer(1, 6), breakdown, Spacer(1, 16),
+    ]
+
+    if s["trips"]:
+        data = [["Trip", "Date", "Route", "Fare", "Tip", "Net"]]
+        for t in s["trips"]:
+            data.append([
+                t["code"], t["date"],
+                f"{t['pickup'][:18]} > {t['drop'][:18]}",
+                _rupees(t["fare"], "Rs. "), _rupees(t["tip"], "Rs. "), _rupees(t["net"], "Rs. "),
+            ])
+        w = doc.width
+        table = Table(data, colWidths=[w * 0.13, w * 0.14, w * 0.33, w * 0.14, w * 0.12, w * 0.14], repeatRows=1)
+        table.setStyle(TableStyle([
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f2f2f2")),
+            ("LINEBELOW", (0, 0), (-1, -1), 0.4, line),
+            ("ALIGN", (3, 0), (-1, -1), "RIGHT"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story += [Paragraph("Trips this week", h2), Spacer(1, 6), table, Spacer(1, 14)]
+
+    story.append(Paragraph(
+        "This is a system generated statement and does not need a signature. "
+        "Keep it for your records and tax filing.",
+        muted,
+    ))
+    doc.build(story)
+    return buf.getvalue()
+
+
+@app.get("/api/driver/earnings/statements/<week_start>/pdf")
+@driver_only
+def driver_statement_pdf(conn, uid, week_start):
+    d = parse_iso_date(week_start)
+    if d is None:
+        return error("Invalid week.", 400)
+    today = datetime.now(IST).date()
+    cur_ws = monday_of(today)
+    ws = monday_of(d)
+    if ws > cur_ws:
+        return error("That week has not started yet.", 400)
+    start, end = week_bounds(ws)
+
+    with conn.cursor() as cur:
+        agg = weekly_aggregates(cur, uid, ws, ws + timedelta(days=7)).get(ws) or blank_week()
+        secs = online_seconds_by_week(cur, uid, [ws]).get(ws, 0)
+        status = statement_status(
+            ws, cur_ws, today, weekly_payout_status(cur, uid, ws, ws + timedelta(days=7)).get(ws)
+        )
+        cur.execute(
+            """
+            SELECT COALESCE(NULLIF(p.full_name, ''), u.username)
+            FROM app_users u LEFT JOIN driver_profile p ON p.user_id = u.id WHERE u.id = %s
+            """,
+            (uid,),
+        )
+        row = cur.fetchone()
+        cur.execute(
+            """
+            SELECT id, provider_name, last4, holder_name, ifsc FROM payout_methods
+            WHERE driver_id = %s AND is_default AND is_active LIMIT 1
+            """,
+            (uid,),
+        )
+        method_row = cur.fetchone()
+        cur.execute(
+            """
+            SELECT trip_code, completed_at, pickup_address, drop_address,
+                   (base_fare + distance_time_fare + surge_amount + toll), tip, driver_payout
+            FROM trips
+            WHERE driver_id = %s AND status = 'completed' AND completed_at >= %s AND completed_at < %s
+            ORDER BY completed_at LIMIT 500
+            """,
+            (uid, start, end),
+        )
+        trips = [
+            {
+                "code": r[0], "date": r[1].astimezone(IST).strftime("%d %b"),
+                "pickup": r[2] or "", "drop": r[3] or "",
+                "fare": money(r[4]), "tip": money(r[5]), "net": money(r[6]),
+            }
+            for r in cur.fetchall()
+        ]
+
+    pdf = build_statement_pdf(
+        {
+            "label": week_label(ws),
+            "driver_name": (row[0] if row else "") or "Driver",
+            "status": status,
+            "online_seconds": secs,
+            "method_label": payout_method_json(method_row)["label"] if method_row else "Not added",
+            "breakdown": finalize_week(agg),
+            "trips": trips,
+        }
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "filename": f"Vistaride-statement-{ws.isoformat()}.pdf",
+            "pdf": base64.b64encode(pdf).decode(),
+        }
+    )
 def init_db():
     conn = None
     try:

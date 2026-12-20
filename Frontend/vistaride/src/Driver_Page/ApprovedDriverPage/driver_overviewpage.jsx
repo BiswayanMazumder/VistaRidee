@@ -592,7 +592,7 @@ const Driver_overviewpage = () => {
                 key={item.key}
                 type="button"
                 className={`dov-nav-item ${item.key === 'overview' ? 'active' : ''}`}
-                // onClick={() => navigate(item.path)}
+                onClick={() => navigate(item.path)}
               >
                 <Icon name={item.icon} size={20} />
                 <span>{item.label}</span>

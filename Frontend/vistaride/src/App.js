@@ -7,6 +7,7 @@ import LoginUser from './LoginAndSignup/LoginUser';
 import BookingPage from './BookingPage/BookingPage';
 import TripLivePage from './BookingPage/TripLivePage';
 import TripCompletePage from './BookingPage/TripCompletePage';
+import EarningAndStatement from './Driver_Page/ApprovedDriverPage/EarningAndStatement';
 
 function App() {
   return (
@@ -16,6 +17,7 @@ function App() {
         <Route path="auth/signup" element={<SignupUser />} />
         <Route path="auth/login" element={<LoginUser />} />
         <Route path="go/home" element={<BookingPage />} />
+        <Route path="driver/earnings" element={<EarningAndStatement />} />
         <Route path="/go/trip/live" element={<TripLivePage />} />
         <Route path="/go/trip/complete" element={<TripCompletePage />} />
       </Routes>
