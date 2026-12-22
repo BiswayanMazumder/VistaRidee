@@ -1,178 +1,240 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import Driverpageheader from './driverpageheader'
 import './driver_page.css'
 import { apiRequest } from '../../Components/StateTransfer'
 
-const call = async (path) => {
-  const res = await apiRequest(path)
-  if (!res || res.ok === false) throw new Error((res && res.error) || 'Something went wrong. Please try again.')
+const call = (path, options) => apiRequest(path, options)
+
+const api = async (path, options) => {
+  const res = await call(path, options)
+  if (!res || res.ok === false) {
+    throw new Error((res && res.error) || 'Something went wrong. Please try again.')
+  }
   return res
 }
 
+const pdfFromResponse = (res) => {
+  if (!res || !res.pdf) throw new Error('Could not load the statement PDF.')
+  const bin = atob(res.pdf)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i)
+  return new Blob([bytes], { type: 'application/pdf' })
+}
+
 const NAV = [
-  { key: 'overview', label: 'Overview', path: '/go/home', icon: 'M3 11l9-8 9 8M5 10v10h14V10M10 20v-6h4v6' },
-  { key: 'earnings', label: 'Earnings & Statements', path: '/driver/earnings', icon: 'M6 3h12v18l-3-2-3 2-3-2-3 2V3zM9 8h6M9 12h6' },
-  { key: 'trips', label: 'Trips & Activity', path: '/driver/trips', icon: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 4-6 8-6s8 2 8 6' },
-  { key: 'vehicles', label: 'Vehicles & Documents', path: '/driver/vehicles', icon: 'M5 16l1.5-6h11L19 16M3 16h18v3H3zM7 19v2M17 19v2' },
-  { key: 'banking', label: 'Banking & Payouts', path: '/driver/banking', icon: 'M3 10l9-6 9 6H3zM5 10v8M9 10v8M15 10v8M19 10v8M3 20h18' },
-  { key: 'tax', label: 'Tax Information', path: '/driver/tax', icon: 'M19 5L5 19M7 9a2 2 0 100-4 2 2 0 000 4zM17 19a2 2 0 100-4 2 2 0 000 4z' },
-  { key: 'inbox', label: 'Inbox & Alerts', path: '/driver/inbox', icon: 'M3 6h18v12H3zM3 7l9 7 9-7' },
-  { key: 'help', label: 'Help & Support', path: '/driver/help', icon: 'M12 22a10 10 0 100-20 10 10 0 000 20zM9.5 9.5a2.5 2.5 0 115 0c0 1.5-2.5 2-2.5 4M12 17.5v.5' },
-  { key: 'settings', label: 'Account Settings', path: '/driver/settings', icon: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4' },
+  { key: 'overview', label: 'Overview', icon: 'home', path: '/driver/overview' },
+  { key: 'earnings', label: 'Earnings & Statements', icon: 'receipt', path: '/driver/earnings' },
+  { key: 'trips', label: 'Trips & Activity', icon: 'user', path: '/driver/trips' },
+  { key: 'vehicles', label: 'Vehicles & Documents', icon: 'car', path: '/driver/vehicles' },
+  { key: 'banking', label: 'Banking & Payouts', icon: 'bank', path: '/driver/banking' },
+  { key: 'tax', label: 'Tax Information', icon: 'percent', path: '/driver/tax' },
+  { key: 'inbox', label: 'Inbox & Alerts', icon: 'mail', path: '/driver/inbox' },
+  { key: 'help', label: 'Help & Support', icon: 'help', path: '/driver/help' },
+  { key: 'settings', label: 'Account Settings', icon: 'settings', path: '/driver/settings' },
 ]
 
-const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-const fmt = (d, o) => new Date(d).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', ...o })
-const day = (d) => fmt(d, { day: '2-digit', month: 'short' })
-const time = (d) => fmt(d, { hour: '2-digit', minute: '2-digit', hour12: false })
-const inr = (v) => `₹${Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-const hm = (s) => `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`
-const short = (a) => (a || '').split(',')[0]
-const cap = (s) => (s === 'in_progress' ? 'In progress' : s.charAt(0).toUpperCase() + s.slice(1))
-const pc = (v) => (v === null || v === undefined ? '-' : `${v}%`)
-
-const WEEKS = Array.from({ length: 12 }, (_, i) => {
-  const from = new Date()
-  from.setDate(from.getDate() - ((from.getDay() + 6) % 7) - i * 7)
-  const to = new Date(from)
-  to.setDate(to.getDate() + 6)
-  return { from: iso(from), to: iso(to), label: `${day(from)} – ${day(to)} ${to.getFullYear()}${i ? '' : ' (Current Week)'}` }
-})
-
-const mapUrl = (t) => `https://www.google.com/maps?saddr=${t.pickup.lat},${t.pickup.lng}&daddr=${t.drop.lat},${t.drop.lng}&output=embed`
-
-const Modal = ({ title, onClose, children }) => {
-  const ref = useRef(null)
-  useEffect(() => {
-    const el = ref.current
-    if (!el.open) el.showModal()
-  }, [])
-  return (
-    <dialog ref={ref} className="ta-modal" onClose={onClose} onClick={(e) => e.target === ref.current && onClose()}>
-      <div className="ta-modal-box">
-        <header><h3>{title}</h3><button onClick={onClose} aria-label="Close">✕</button></header>
-        {children}
-      </div>
-    </dialog>
-  )
+const ICONS = {
+  home: 'M3 11l9-8 9 8M5 10v10h14V10M10 20v-6h4v6',
+  receipt: 'M6 3h12v18l-3-2-3 2-3-2-3 2V3zM9 8h6M9 12h6',
+  user: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 4-6 8-6s8 2 8 6',
+  car: 'M5 16l1.5-6h11L19 16M3 16h18v3H3zM7 19v2M17 19v2',
+  bank: 'M3 10l9-6 9 6H3zM5 10v8M9 10v8M15 10v8M19 10v8M3 20h18',
+  percent: 'M19 5L5 19M7 9a2 2 0 100-4 2 2 0 000 4zM17 19a2 2 0 100-4 2 2 0 000 4z',
+  mail: 'M3 6h18v12H3zM3 7l9 7 9-7',
+  help: 'M12 22a10 10 0 100-20 10 10 0 000 20zM9.5 9.5a2.5 2.5 0 115 0c0 1.5-2.5 2-2.5 4M12 17.5v.5',
+  settings: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4',
+  download: 'M12 3v12M7 11l5 5 5-5M5 21h14',
+  chevron: 'M9 6l6 6-6 6',
 }
 
-const Rows = ({ data }) => (
-  <dl className="ta-rows">
-    {data.map(([k, v], i) => <div key={i}><dt>{k}</dt><dd>{v}</dd></div>)}
-  </dl>
+const Icon = ({ name, size = 18 }) => (
+  <svg
+    viewBox="0 0 24 24"
+    width={size}
+    height={size}
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d={ICONS[name]} />
+  </svg>
 )
 
-const HeatMap = ({ points }) => {
-  const list = points.filter((p) => p.lat && p.lng)
-  if (!list.length) return <p>Complete a trip to see your pickup hotspots.</p>
-  const lats = list.map((p) => p.lat)
-  const lngs = list.map((p) => p.lng)
-  const minLat = Math.min(...lats)
-  const minLng = Math.min(...lngs)
-  const span = Math.max(Math.max(...lats) - minLat, Math.max(...lngs) - minLng, 0.01)
-  return (
-    <>
-      <svg className="ta-heat" viewBox="-10 -10 120 120" role="img" aria-label="Pickup hotspots">
-        {list.map((p, i) => (
-          <circle key={i} cx={((p.lng - minLng) / span) * 100} cy={100 - ((p.lat - minLat) / span) * 100} r="6">
-            <title>{short(p.address)}</title>
-          </circle>
-        ))}
-      </svg>
-      <p>Each dot is a pickup. Darker areas had more pickups.</p>
-    </>
-  )
+const inr = (n) =>
+  '₹' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+const duration = (seconds) => {
+  const s = Number(seconds || 0)
+  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`
 }
 
-const TripsandActivity = () => {
+const toDate = (iso) => new Date(`${String(iso).slice(0, 10)}T00:00:00`)
+const shortDate = (iso) => toDate(iso).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })
+const longDate = (iso) =>
+  toDate(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+const fullDate = (iso) =>
+  toDate(iso).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+const stamp = (iso) =>
+  new Date(iso).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' })
+
+const STATUS_LABEL = { processing: 'Processing', paid: 'Paid', failed: 'Failed', pending: 'Pending' }
+
+const HELP_LINKS = [
+  'How payouts are calculated',
+  'Understanding tax deductions',
+  'Dispute statement or trip fare',
+  'Contact earnings support',
+]
+
+const Skeleton = ({ w = '100%', h = 14 }) => <div className="es-skel" style={{ width: w, height: h }} />
+
+const EarningAndStatement = () => {
   const navigate = useNavigate()
-  const [week, setWeek] = useState(0)
-  const [tab, setTab] = useState('all')
-  const [query, setQuery] = useState('')
-  const [q, setQ] = useState('')
+  const [summary, setSummary] = useState(null)
+  const [summaryError, setSummaryError] = useState('')
+  const [weekStart, setWeekStart] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
+
+  const [year, setYear] = useState(new Date().getFullYear())
   const [page, setPage] = useState(1)
-  const [filters, setFilters] = useState({ sort: 'newest', min_fare: '', tips: false })
-  const [list, setList] = useState(null)
-  const [activity, setActivity] = useState(null)
-  const [overview, setOverview] = useState(null)
-  const [modal, setModal] = useState(null)
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [search, setSearch] = useState('')
+  const [debounced, setDebounced] = useState('')
+  const [history, setHistory] = useState(null)
+  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyError, setHistoryError] = useState('')
 
-  const { from, to } = WEEKS[week]
-  const params = new URLSearchParams({ from, to, status: tab, q, page, sort: filters.sort, min_fare: filters.min_fare, tips: filters.tips ? '1' : '' }).toString()
-
-  useEffect(() => {
-    const id = setTimeout(() => { setQ(query.trim()); setPage(1) }, 350)
-    return () => clearTimeout(id)
-  }, [query])
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [cashingOut, setCashingOut] = useState(false)
+  const [pdfBusy, setPdfBusy] = useState('')
+  const [toast, setToast] = useState(null)
 
   useEffect(() => {
-    let live = true
-    setList(null)
-    setError('')
-    call(`/api/driver/trips?${params}`).then((d) => live && setList(d)).catch((e) => live && setError(e.message))
-    return () => { live = false }
-  }, [params])
-
-  useEffect(() => {
-    let live = true
-    setActivity(null)
-    call(`/api/driver/activity?from=${from}&to=${to}`).then((d) => live && setActivity(d)).catch((e) => live && setError(e.message))
-    return () => { live = false }
-  }, [from, to])
-
-  useEffect(() => {
-    call('/api/driver/overview').then(setOverview).catch((e) => setError(e.message))
-  }, [])
-
-  const close = useCallback(() => setModal(null), [])
-
-  const openTrip = async (code, type) => {
-    try {
-      const { trip } = await call(`/api/driver/trips/${encodeURIComponent(code)}`)
-      setModal({ type, trip })
-    } catch (e) {
-      setError(e.message)
+    let cancelled = false
+    setSummaryError('')
+    api(`/api/driver/earnings/summary${weekStart ? `?week_start=${weekStart}` : ''}`)
+      .then((d) => {
+        if (!cancelled) setSummary(d)
+      })
+      .catch((e) => {
+        if (!cancelled) setSummaryError(e.message)
+      })
+    return () => {
+      cancelled = true
     }
-  }
+  }, [weekStart, reloadKey])
 
-  const exportCsv = async () => {
-    setBusy(true)
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebounced(search.trim())
+      setPage(1)
+    }, 300)
+    return () => clearTimeout(t)
+  }, [search])
+
+  useEffect(() => {
+    let cancelled = false
+    setHistoryLoading(true)
+    setHistoryError('')
+    const params = new URLSearchParams({ year: String(year), page: String(page), per_page: '5' })
+    if (debounced) params.set('q', debounced)
+    api(`/api/driver/earnings/statements?${params.toString()}`)
+      .then((d) => {
+        if (!cancelled) {
+          setHistory(d)
+          setHistoryLoading(false)
+        }
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setHistoryError(e.message)
+          setHistoryLoading(false)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [year, page, debounced, reloadKey])
+
+  useEffect(() => {
+    if (!toast) return undefined
+    const t = setTimeout(() => setToast(null), 4000)
+    return () => clearTimeout(t)
+  }, [toast])
+
+  const showError = (message) => setToast({ type: 'error', message })
+
+  const downloadPdf = async (ws) => {
+    setPdfBusy(`d-${ws}`)
     try {
-      const res = await call(`/api/driver/trips/export?${params}`)
-      const url = URL.createObjectURL(new Blob([res.csv], { type: 'text/csv;charset=utf-8' }))
+      const res = await api(`/api/driver/earnings/statements/${ws}/pdf`)
+      const url = URL.createObjectURL(pdfFromResponse(res))
       const a = document.createElement('a')
       a.href = url
-      a.download = res.filename
+      a.download = res.filename || `Vistaride-statement-${ws}.pdf`
+      document.body.appendChild(a)
       a.click()
-      URL.revokeObjectURL(url)
+      a.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
     } catch (e) {
-      setError(e.message)
+      showError(e.message)
+    } finally {
+      setPdfBusy('')
     }
-    setBusy(false)
   }
 
-  const a = activity
-  const rating = overview?.rating
-  const vehicle = overview?.vehicle
-  const tasks = overview?.documents.upcoming_tasks
-  const cancelled = a ? a.driver_cancelled + a.other_cancelled : 0
-  const rate = a && a.completed + a.driver_cancelled ? `${Math.round((a.completed / (a.completed + a.driver_cancelled)) * 100)}%` : '-'
-  const avgKm = a?.completed ? (a.distance_km / a.completed).toFixed(1) : '0.0'
-  const avgPay = a?.completed ? a.earnings / a.completed : 0
-  const perHour = a?.online_seconds ? (a.completed / (a.online_seconds / 3600)).toFixed(1) : '0.0'
+  const viewPdf = async (ws) => {
+    const win = window.open('', '_blank')
+    setPdfBusy(`v-${ws}`)
+    try {
+      const res = await api(`/api/driver/earnings/statements/${ws}/pdf`)
+      const url = URL.createObjectURL(pdfFromResponse(res))
+      if (win) win.location.href = url
+      else window.open(url, '_blank')
+      setTimeout(() => URL.revokeObjectURL(url), 60000)
+    } catch (e) {
+      if (win) win.close()
+      showError(e.message)
+    } finally {
+      setPdfBusy('')
+    }
+  }
 
-  const stats = a ? [
-    ['Completed Trips', a.completed, `${rate} completion rate`, [['Completed', a.completed], ['Cancelled by you', a.driver_cancelled], ['Cancelled by rider or system', a.other_cancelled], ['Completion rate', rate]]],
-    ['Total Distance', `${a.distance_km} km`, `${avgKm} km avg per trip`, [['Total distance', `${a.distance_km} km`], ['Average per trip', `${avgKm} km`]]],
-    ['Time Online & Driving', hm(a.online_seconds), `${hm(a.driving_seconds)} active trip time`, [['Time online', hm(a.online_seconds)], ['Active trip time', hm(a.driving_seconds)], ['Trips per online hour', perHour]]],
-    ['Trip Earnings', inr(a.earnings), `Includes ${inr(a.tips)} tips`, [['Trip earnings', inr(a.earnings)], ['Tips included', inr(a.tips)], ['Average per trip', inr(avgPay)]]],
-  ] : []
+  const cashOut = async () => {
+    setCashingOut(true)
+    try {
+      const d = await api('/api/driver/payouts/instant', { method: 'POST', body: {} })
+      setConfirmOpen(false)
+      setToast({ type: 'success', message: `${inr(d.net)} is on its way to ${d.method}.` })
+      setReloadKey((k) => k + 1)
+    } catch (e) {
+      setConfirmOpen(false)
+      showError(e.message)
+    } finally {
+      setCashingOut(false)
+    }
+  }
 
-  const trip = modal?.trip
+  const sel = summary ? summary.selected : null
+  const instant = summary ? summary.instant_pay : null
+  const method = summary ? summary.payout_method : null
+  const firstName = summary ? String(summary.driver_name || '').split(' ')[0] : ''
+
+  const pageNumbers = () => {
+    if (!history) return []
+    const pages = history.pages
+    const start = Math.max(1, Math.min(history.page - 2, pages - 4))
+    const end = Math.min(pages, start + 4)
+    const out = []
+    for (let i = start; i <= end; i += 1) out.push(i)
+    return out
+  }
+
+  const showingFrom = history && history.total ? (history.page - 1) * history.per_page + 1 : 0
+  const showingTo = history ? Math.min(history.page * history.per_page, history.total) : 0
 
   return (
     <div>
@@ -181,207 +243,446 @@ const TripsandActivity = () => {
         <aside className="dov-side">
           <nav className="dov-nav" aria-label="Driver navigation">
             {NAV.map((item) => (
-              <button key={item.key} type="button" className={`dov-nav-item ${item.key === 'trips' ? 'active' : ''}`} onClick={() => navigate(item.path)}>
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d={item.icon} />
-                </svg>
+              <button
+                key={item.key}
+                type="button"
+                className={`dov-nav-item ${item.key === 'earnings' ? 'active' : ''}`}
+                onClick={() => navigate(item.path)}
+              >
+                <Icon name={item.icon} size={20} />
                 <span>{item.label}</span>
               </button>
             ))}
           </nav>
         </aside>
 
-        <main className="dov-main ta">
-          <div className="ta-head">
+        <main className="dov-main es-main">
+          <div className="es-crumbs">
+            Home / <span>Earnings &amp; Statements</span>
+          </div>
+
+          <div className="es-head">
             <div>
-              <h1>Trips & Activity</h1>
-              <p>Track your completed trips, routes, passenger ratings, and driving performance.</p>
+              <h1 className="es-title">Earnings &amp; Statements</h1>
+              <p className="es-sub">
+                Weekly statements, breakdowns, and payment history{firstName ? ` for ${firstName}` : ''}.
+              </p>
             </div>
-            <div className="ta-actions">
-              <select aria-label="Week" value={week} onChange={(e) => { setWeek(Number(e.target.value)); setPage(1) }}>
-                {WEEKS.map((w, i) => <option key={w.from} value={i}>{w.label}</option>)}
+            <div className="es-tools">
+              <select
+                className="es-select"
+                value={sel ? sel.week_start : ''}
+                onChange={(e) => setWeekStart(e.target.value)}
+                disabled={!summary}
+              >
+                {summary ? (
+                  summary.weeks.map((w) => (
+                    <option key={w.week_start} value={w.week_start}>
+                      {w.label}
+                      {w.is_current ? ' (Current Week)' : ''}
+                    </option>
+                  ))
+                ) : (
+                  <option value="">Loading…</option>
+                )}
               </select>
-              <button onClick={() => setModal({ type: 'filter', draft: filters })}>Filter Trips</button>
-              <button className="ta-dark" onClick={exportCsv} disabled={busy}>{busy ? 'Exporting…' : 'Export Trip Log (CSV)'}</button>
+              <button
+                type="button"
+                className="es-btn-dark"
+                disabled={!sel || pdfBusy === `d-${sel.week_start}`}
+                onClick={() => sel && downloadPdf(sel.week_start)}
+              >
+                <Icon name="download" size={14} />
+                Download Statement (PDF)
+              </button>
             </div>
           </div>
 
-          {error && <div className="ta-error" role="alert">{error}</div>}
+          {summaryError && <div className="es-error">{summaryError}</div>}
 
-          <div className="ta-grid">
-            <div className="ta-col">
-              <div className="ta-stats">
-                {a ? stats.map(([label, value, sub, more]) => (
-                  <button key={label} className="ta-card" onClick={() => setModal({ type: 'info', title: label, rows: more })}>
-                    <span>{label}</span><strong>{value}</strong><small>{sub}</small>
-                  </button>
-                )) : <div className="ta-card">{error ? 'Summary could not be loaded.' : 'Loading summary…'}</div>}
-              </div>
+          <section className="es-cards">
+            <div className="es-card">
+              <p className="es-stat-label">{sel && !sel.is_current ? 'Week Earnings' : 'Current Week Earnings'}</p>
+              {sel ? (
+                <>
+                  <p className="es-stat-value">{inr(sel.net)}</p>
+                  <p className="es-stat-line">
+                    <span>
+                      {sel.is_current ? 'Estimated payout' : 'Payout'}: {shortDate(sel.payout_date)}
+                    </span>
+                    <button
+                      type="button"
+                      className="es-pill"
+                      disabled={!instant || !instant.can_cash_out}
+                      onClick={() => setConfirmOpen(true)}
+                    >
+                      Cash Out
+                    </button>
+                  </p>
+                  <p className="es-stat-foot">
+                    Fares: {inr(sel.fares)} • Tips: {inr(sel.tips)} • Promos: {inr(sel.promos)}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <Skeleton w="60%" h={30} />
+                  <div style={{ height: 8 }} />
+                  <Skeleton w="90%" />
+                </>
+              )}
+            </div>
 
-              <section className="ta-card">
-                <h2>Trips Log</h2>
-                <div className="ta-toolbar">
-                  <nav>
-                    {[['all', 'All Trips'], ['completed', 'Completed'], ['cancelled', 'Cancelled'], ['active', 'Active']].map(([key, label]) => (
-                      <button key={key} className={tab === key ? 'on' : ''} onClick={() => { setTab(key); setPage(1) }}>
-                        {label} ({list?.counts[key] ?? '…'})
-                      </button>
-                    ))}
-                  </nav>
-                  <input type="search" placeholder="Search trip ID, location, or passenger..." value={query} onChange={(e) => setQuery(e.target.value)} />
+            <div className="es-card">
+              <p className="es-stat-label">Time Online</p>
+              {sel ? (
+                <>
+                  <p className="es-stat-value">{duration(sel.online_seconds)}</p>
+                  <p className="es-stat-line">
+                    <span>
+                      {sel.trips} completed trips • {sel.trips_per_hour == null ? '0' : sel.trips_per_hour} trips / hr
+                    </span>
+                  </p>
+                  <div className="es-bar">
+                    <div style={{ width: `${sel.progress_pct}%` }} />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Skeleton w="50%" h={30} />
+                  <div style={{ height: 8 }} />
+                  <Skeleton w="80%" />
+                </>
+              )}
+            </div>
+
+            <div className="es-card">
+              <p className="es-stat-label">Next Payout</p>
+              {summary ? (
+                <>
+                  <p className="es-stat-value">{inr(summary.next_payout.amount)}</p>
+                  <p className="es-stat-line">
+                    <span>Processing • Est. {longDate(summary.next_payout.date)}</span>
+                  </p>
+                  <p className="es-stat-foot">{method ? method.label : 'No bank account added'}</p>
+                </>
+              ) : (
+                <>
+                  <Skeleton w="60%" h={30} />
+                  <div style={{ height: 8 }} />
+                  <Skeleton w="85%" />
+                </>
+              )}
+            </div>
+
+            <div className="es-card">
+              <p className="es-stat-label">Total {summary ? summary.month.label : ''} Earnings</p>
+              {summary ? (
+                <>
+                  <p className="es-stat-value">{inr(summary.month.earnings)}</p>
+                  <p className="es-stat-line">
+                    <span>
+                      {summary.month.statements} completed statement{summary.month.statements === 1 ? '' : 's'}
+                    </span>
+                  </p>
+                  <p className="es-stat-foot">
+                    {summary.last_payout
+                      ? `Last payout: ${inr(summary.last_payout.amount)} on ${stamp(summary.last_payout.at)}`
+                      : 'No payouts yet'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <Skeleton w="60%" h={30} />
+                  <div style={{ height: 8 }} />
+                  <Skeleton w="85%" />
+                </>
+              )}
+            </div>
+          </section>
+
+          <div className="es-layout">
+            <div className="es-col">
+              <section className="es-card">
+                <h2 className="es-card-title">Earnings Breakdown ({sel ? sel.label : '…'})</h2>
+                <p className="es-card-note">
+                  {sel && !sel.is_current ? 'Weekly statement breakdown' : 'Current week statement breakdown'}
+                </p>
+                {sel ? (
+                  <>
+                    <div className="es-row"><span>Trip Fares</span><span>{inr(sel.fares)}</span></div>
+                    <div className="es-row"><span>Rider Tips</span><span>{inr(sel.tips)}</span></div>
+                    <div className="es-row"><span>Promotions &amp; Incentives</span><span>{inr(sel.promos)}</span></div>
+                    <div className="es-row"><span>Tolls &amp; Surcharges</span><span>{inr(sel.tolls)}</span></div>
+                    <div className="es-row es-gross"><span>Gross Earnings</span><span>{inr(sel.gross)}</span></div>
+                    <div className="es-row"><span>Platform Fees &amp; Deductions</span><span>{inr(sel.fees)}</span></div>
+                    <div className="es-row es-net"><span>Net Earnings</span><span>{inr(sel.net)}</span></div>
+                    <p className="es-card-note" style={{ marginTop: 10, marginBottom: 0 }}>
+                      {method
+                        ? `Payout scheduled for ${fullDate(sel.payout_date)} to ${method.label}`
+                        : 'Add a bank account to receive your payout.'}
+                    </p>
+                  </>
+                ) : (
+                  <div style={{ display: 'grid', gap: 10 }}>
+                    <Skeleton /><Skeleton /><Skeleton /><Skeleton /><Skeleton w="70%" />
+                  </div>
+                )}
+              </section>
+
+              <section className="es-card">
+                <div className="es-hist-head">
+                  <h2 className="es-card-title">Statement History</h2>
+                  <div className="es-hist-tools">
+                    <select
+                      className="es-select es-select-sm"
+                      value={year}
+                      onChange={(e) => {
+                        setYear(Number(e.target.value))
+                        setPage(1)
+                      }}
+                    >
+                      {(history ? history.years : [year]).map((y) => (
+                        <option key={y} value={y}>Year: {y}</option>
+                      ))}
+                    </select>
+                    <input
+                      className="es-search"
+                      type="text"
+                      placeholder="Search statements..."
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                    />
+                  </div>
                 </div>
-                <div className="ta-scroll">
-                  <table>
+
+                {historyError && <div className="es-error">{historyError}</div>}
+
+                <div className="es-table-wrap">
+                  <table className="es-table">
                     <thead>
-                      <tr>{['Trip ID & Date', 'Passenger', 'Route (Pick-up → Drop-off)', 'Distance / Duration', 'Fare & Tip', 'Status', 'Actions'].map((h) => <th key={h}>{h}</th>)}</tr>
+                      <tr>
+                        <th>Statement Period</th>
+                        <th>Trips</th>
+                        <th>Hours</th>
+                        <th>Net Earnings</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
                     </thead>
                     <tbody>
-                      {list?.items.map((t) => (
-                        <tr key={t.code}>
-                          <td>#{t.code}<small>{day(t.at)} • {time(t.at)}</small></td>
-                          <td>{t.passenger}{t.stars ? ` • ${t.stars}★` : ''}</td>
-                          <td>{short(t.pickup.address)} → {short(t.drop.address)}</td>
-                          <td>{t.distance_km} km • {t.duration_min}m</td>
-                          <td>{inr(t.payout)}{t.tip > 0 && <small>incl. {inr(t.tip)} tip</small>}</td>
-                          <td><em className={`ta-pill ${t.status}`}>{cap(t.status)}</em></td>
-                          <td>
-                            <button className="ta-link" onClick={() => openTrip(t.code, 'route')}>View Route</button>
-                            <button className="ta-link" onClick={() => openTrip(t.code, 'trip')}>Details</button>
-                          </td>
-                        </tr>
-                      ))}
-                      {!list?.items.length && <tr><td colSpan="7">{list ? 'No trips match. Try another week or clear your filters.' : error ? 'Trips could not be loaded.' : 'Loading trips…'}</td></tr>}
+                      {historyLoading && !history && (
+                        <tr><td colSpan="6" className="es-empty">Loading statements…</td></tr>
+                      )}
+                      {history && history.items.length === 0 && (
+                        <tr><td colSpan="6" className="es-empty">No statements found.</td></tr>
+                      )}
+                      {history &&
+                        history.items.map((row) => (
+                          <tr key={row.week_start} style={{ opacity: historyLoading ? 0.55 : 1 }}>
+                            <td>{row.label}</td>
+                            <td>{row.trips}</td>
+                            <td>{duration(row.online_seconds)}</td>
+                            <td>{inr(row.net)}</td>
+                            <td>
+                              <span className={`es-badge ${row.status}`}>{STATUS_LABEL[row.status] || row.status}</span>
+                            </td>
+                            <td>
+                              <span className="es-actions">
+                                <button
+                                  type="button"
+                                  className="es-link"
+                                  disabled={pdfBusy === `d-${row.week_start}`}
+                                  onClick={() => downloadPdf(row.week_start)}
+                                >
+                                  Download PDF
+                                </button>
+                                <button
+                                  type="button"
+                                  className="es-link"
+                                  disabled={pdfBusy === `v-${row.week_start}`}
+                                  onClick={() => viewPdf(row.week_start)}
+                                >
+                                  View
+                                </button>
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
                     </tbody>
                   </table>
                 </div>
-                {list && list.total > 0 && (
-                  <footer className="ta-pages">
-                    <span>Showing {(list.page - 1) * list.per_page + 1}–{(list.page - 1) * list.per_page + list.items.length} of {list.total} trips</span>
-                    <div>
-                      <button disabled={list.page <= 1} onClick={() => setPage(list.page - 1)} aria-label="Previous page">‹</button>
-                      <span>{list.page} / {list.pages}</span>
-                      <button disabled={list.page >= list.pages} onClick={() => setPage(list.page + 1)} aria-label="Next page">›</button>
-                    </div>
-                  </footer>
-                )}
+
+                <div className="es-pager">
+                  <span>
+                    {history && history.total
+                      ? `Showing ${showingFrom}–${showingTo} of ${history.total} statements`
+                      : 'Showing 0 statements'}
+                  </span>
+                  <div className="es-pages">
+                    <button
+                      type="button"
+                      className="es-page-btn"
+                      disabled={!history || history.page <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    >
+                      ‹
+                    </button>
+                    {pageNumbers().map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`es-page-btn${history && history.page === n ? ' active' : ''}`}
+                        onClick={() => setPage(n)}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="es-page-btn"
+                      disabled={!history || history.page >= history.pages}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      ›
+                    </button>
+                  </div>
+                </div>
               </section>
             </div>
 
-            <aside className="ta-col">
-              <section className="ta-card">
-                <h2>Recent Route Map</h2>
-                {a?.last_trip ? (
-                  <>
-                    <iframe title="Last trip route" src={mapUrl(a.last_trip)} loading="lazy" />
-                    <small>Last Trip: #{a.last_trip.code} • {a.last_trip.distance_km} km • {a.last_trip.duration_min}m</small>
-                    <button className="ta-link" onClick={() => setModal({ type: 'route', trip: a.last_trip })}>Expand route</button>
-                  </>
-                ) : <p>{a ? 'No completed trip in this week.' : error ? 'Route could not be loaded.' : 'Loading route…'}</p>}
-                {a && <button className="ta-link" onClick={() => setModal({ type: 'heat' })}>View full activity heat map</button>}
+            <div className="es-col">
+              <section className="es-card">
+                <h2 className="es-card-title">Instant Pay</h2>
+                <div className="es-row" style={{ marginTop: 6 }}>
+                  <span>Available for cash out:</span>
+                  <span className="es-big-amount">{instant ? inr(instant.available) : '—'}</span>
+                </div>
+                <p className="es-small">
+                  {method ? `Transfer to ${method.label}` : 'Add a bank account to cash out'}
+                </p>
+                <div style={{ height: 8 }} />
+                {method ? (
+                  <button
+                    type="button"
+                    className="es-btn-dark es-btn-block"
+                    disabled={!instant || !instant.can_cash_out}
+                    onClick={() => setConfirmOpen(true)}
+                  >
+                    Cash Out Now
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="es-btn-dark es-btn-block"
+                    onClick={() => navigate('/driver/overview')}
+                  >
+                    Add Bank Account
+                  </button>
+                )}
+                {instant && (
+                  <p className="es-warn">Minimum cash out is {inr(instant.min_amount).replace('.00', '')}.</p>
+                )}
+                {summary && summary.last_payout && (
+                  <p className="es-small">
+                    Last payout: {inr(summary.last_payout.amount)} on {stamp(summary.last_payout.at)}
+                  </p>
+                )}
               </section>
 
-              {rating && (
-                <section className="ta-card">
-                  <h2>Driver Performance</h2>
-                  <Rows data={[['Acceptance Rate', pc(rating.acceptance_pct)], ['Cancellation Rate', pc(rating.cancellation_pct)], ['Driver Rating', rating.value ? `${rating.value.toFixed(2)} ★` : '-'], ['5-Star Feedback', pc(rating.five_star_pct)]]} />
-                  <button className="ta-link" onClick={() => setModal({ type: 'info', title: 'How these are measured', rows: [['Acceptance Rate', 'Share of ride offers you accepted'], ['Cancellation Rate', 'Share of accepted rides you cancelled'], ['Driver Rating', `Average of ${rating.rated_trips} rated trips`], ['5-Star Feedback', 'Share of ratings that were 5 stars']] })}>What do these mean?</button>
-                </section>
-              )}
-
-              {overview && (
-                <section className="ta-card">
-                  <h2>Active Vehicle</h2>
-                  {vehicle ? (
+              <section className="es-card">
+                <h2 className="es-card-title">Payout Method</h2>
+                {summary ? (
+                  method ? (
                     <>
-                      <p><b>{vehicle.name}</b> {vehicle.approved && <em className="ta-pill completed">Active & Approved</em>}</p>
-                      <small>License Plate: {vehicle.plate}</small>
-                      <small>Documents status: {tasks} upcoming tasks</small>
+                      <div className="es-method">
+                        <div className="es-method-main">
+                          <Icon name="bank" size={28} />
+                          <div>
+                            <p className="es-method-name">{method.label}</p>
+                            <p className="es-method-sub">{method.holder_name}</p>
+                          </div>
+                        </div>
+                        <span className="es-tag">Primary Account</span>
+                      </div>
+                      <button type="button" className="es-link" onClick={() => navigate('/driver/banking')}>
+                        <strong>Change bank account</strong>
+                      </button>
                     </>
-                  ) : <p>No vehicle added yet.</p>}
-                  <button className="ta-link" onClick={() => setModal({ type: 'info', title: 'Vehicle documents', rows: overview.documents.items.map((d) => [d.label, `${cap(d.state)}${d.expires_on ? ` • expires ${day(d.expires_on)}` : ''}`]) })}>Manage vehicle documents</button>
-                </section>
-              )}
+                  ) : (
+                    <>
+                      <p className="es-small" style={{ margin: '10px 0' }}>No bank account added yet.</p>
+                      <button type="button" className="es-link" onClick={() => navigate('/driver/overview')}>
+                        <strong>Add bank account</strong>
+                      </button>
+                    </>
+                  )
+                ) : (
+                  <Skeleton h={40} />
+                )}
+              </section>
 
-              {a && (
-                <section className="ta-card">
-                  <h2>Recent Activity Feed</h2>
-                  <ul className="ta-feed">
-                    {a.feed.slice(0, 5).map((f, i) => (
-                      <li key={i}><button onClick={() => openTrip(f.code, 'trip')}><time>{f.at && `${day(f.at)}, ${time(f.at)}`}</time><span>{f.text}</span></button></li>
-                    ))}
-                  </ul>
-                  {!a.feed.length && <p>Your trip updates will appear here.</p>}
-                  {a.feed.length > 5 && <button className="ta-link" onClick={() => setModal({ type: 'feed' })}>View all activity</button>}
-                </section>
-              )}
-            </aside>
+              <section className="es-card">
+                <h2 className="es-card-title">Tax Documents</h2>
+                {summary ? (
+                  <>
+                    <p className="es-small" style={{ marginTop: 8 }}><strong>{summary.tax.title}</strong></p>
+                    <p className="es-small">Available {summary.tax.available_on}</p>
+                    {summary.tax.monthly_available && <p className="es-small">Monthly TDS &amp; invoices available</p>}
+                    <div style={{ height: 6 }} />
+                    <button type="button" className="es-link" onClick={() => navigate('/driver/tax')}>
+                      <strong>View Tax Information</strong>
+                    </button>
+                  </>
+                ) : (
+                  <Skeleton h={40} />
+                )}
+              </section>
+
+              <section className="es-card">
+                <h2 className="es-card-title">Help &amp; Support</h2>
+                <div style={{ marginTop: 8 }}>
+                  {HELP_LINKS.map((label) => (
+                    <button key={label} type="button" className="es-help-link" onClick={() => navigate('/driver/help')}>
+                      <span>{label}</span>
+                      <Icon name="chevron" size={10} />
+                    </button>
+                  ))}
+                </div>
+              </section>
+            </div>
           </div>
-
-          {modal?.type === 'info' && <Modal title={modal.title} onClose={close}><Rows data={modal.rows} /></Modal>}
-
-          {modal?.type === 'heat' && <Modal title="Activity heat map" onClose={close}><HeatMap points={a?.points || []} /></Modal>}
-
-          {modal?.type === 'feed' && (
-            <Modal title="All activity" onClose={close}>
-              <Rows data={(a?.feed || []).map((f, i) => [<span key={i}>{f.text}</span>, f.at && `${day(f.at)}, ${time(f.at)}`])} />
-            </Modal>
-          )}
-
-          {modal?.type === 'route' && (
-            <Modal title={`Route #${trip.code}`} onClose={close}>
-              <iframe className="ta-big" title="Trip route" src={mapUrl(trip)} />
-              <Rows data={[['Pick-up', trip.pickup.address], ['Drop-off', trip.drop.address]]} />
-              <small>The map shows a suggested route, not the GPS path driven.</small>
-            </Modal>
-          )}
-
-          {modal?.type === 'trip' && (
-            <Modal title={`Trip #${trip.code}`} onClose={close}>
-              <Rows data={[
-                ['Status', `${cap(trip.status)}${trip.cancelled_by ? ` by ${trip.cancelled_by}` : ''}`],
-                ['Date', `${day(trip.at)}, ${time(trip.at)}`],
-                ['Passenger', trip.passenger],
-                ['Ride type', trip.ride_name || '-'],
-                ['Pick-up', trip.pickup.address],
-                ['Drop-off', trip.drop.address],
-                ['Distance / Duration', `${trip.distance_km} km • ${trip.duration_min}m`],
-                ...(trip.status === 'completed' ? [['Base fare', inr(trip.base)], ['Distance and time', inr(trip.distance_time)], ['Surge', inr(trip.surge)], ['Toll', inr(trip.toll)], ['Tip', inr(trip.tip)], ['Service fee', `- ${inr(trip.service_fee)}`], ['You earned', inr(trip.payout)]] : []),
-                ['Rating', trip.stars ? `${trip.stars} ★` : 'Not rated'],
-                ...(trip.comment ? [['Comment', trip.comment]] : []),
-                ...(trip.compliments.length ? [['Compliments', trip.compliments.join(', ')]] : []),
-                ...(trip.note ? [['Rider note', trip.note]] : []),
-              ]} />
-              <button className="ta-dark" onClick={() => setModal({ type: 'route', trip })}>View Route</button>
-            </Modal>
-          )}
-
-          {modal?.type === 'filter' && (
-            <Modal title="Filter trips" onClose={close}>
-              <label>Sort by
-                <select value={modal.draft.sort} onChange={(e) => setModal({ ...modal, draft: { ...modal.draft, sort: e.target.value } })}>
-                  <option value="newest">Newest first</option>
-                  <option value="oldest">Oldest first</option>
-                  <option value="earnings">Highest earnings</option>
-                  <option value="distance">Longest distance</option>
-                </select>
-              </label>
-              <label>Minimum earnings (₹)
-                <input type="number" min="0" value={modal.draft.min_fare} onChange={(e) => setModal({ ...modal, draft: { ...modal.draft, min_fare: e.target.value } })} />
-              </label>
-              <label className="ta-check">
-                <input type="checkbox" checked={modal.draft.tips} onChange={(e) => setModal({ ...modal, draft: { ...modal.draft, tips: e.target.checked } })} />
-                Only trips with tips
-              </label>
-              <div className="ta-actions">
-                <button onClick={() => { setFilters({ sort: 'newest', min_fare: '', tips: false }); setPage(1); close() }}>Clear filters</button>
-                <button className="ta-dark" onClick={() => { setFilters(modal.draft); setPage(1); close() }}>Apply filters</button>
-              </div>
-            </Modal>
-          )}
         </main>
       </div>
+
+      {confirmOpen && instant && method && (
+        <div className="es-overlay" onClick={() => !cashingOut && setConfirmOpen(false)}>
+          <div className="es-modal" onClick={(e) => e.stopPropagation()}>
+            <h3>Cash out {inr(instant.available)}?</h3>
+            <p>The money will be sent to {method.label}.</p>
+            <div className="es-row"><span>Amount</span><span>{inr(instant.available)}</span></div>
+            <div className="es-row">
+              <span>Instant transfer fee</span>
+              <span>{instant.fee > 0 ? `- ${inr(instant.fee)}` : 'Free'}</span>
+            </div>
+            <div className="es-row es-net">
+              <span>You receive</span>
+              <span>{inr(instant.available - instant.fee)}</span>
+            </div>
+            <div className="es-modal-actions">
+              <button type="button" className="es-btn-light" disabled={cashingOut} onClick={() => setConfirmOpen(false)}>
+                Cancel
+              </button>
+              <button type="button" className="es-btn-dark" disabled={cashingOut} onClick={cashOut}>
+                {cashingOut ? 'Sending…' : 'Confirm'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className={`es-toast ${toast.type}`}>{toast.message}</div>}
     </div>
   )
 }
 
-export default TripsandActivity
+export default EarningAndStatement
