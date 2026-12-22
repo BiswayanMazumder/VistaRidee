@@ -1620,3 +1620,56 @@
   .es-cards { grid-template-columns: 1fr; }
   .es-title { font-size: 28px; line-height: 34px; }
 }
+.ta { min-width: 0; padding: 24px; background: #f5f6f7; color: #111827; font-size: 14px; box-sizing: border-box; }
+.ta *, .ta *::before, .ta *::after { box-sizing: border-box; }
+.ta h1 { margin: 0; font-size: 28px; }
+.ta h2 { margin: 0 0 12px; font-size: 16px; }
+.ta p { margin: 6px 0; color: #4b5563; }
+.ta small { display: block; color: #6b7280; margin-top: 4px; }
+.ta button, .ta select, .ta input { font: inherit; color: inherit; }
+.ta button { cursor: pointer; background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 12px; }
+.ta button:disabled { opacity: .5; cursor: default; }
+.ta select, .ta input:not([type=checkbox]) { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 12px; }
+.ta button.ta-dark { background: #111; border-color: #111; color: #fff; }
+.ta button.ta-link { border: 0; background: none; padding: 6px 10px 0 0; font-weight: 600; }
+.ta-head, .ta-toolbar, .ta-pages { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.ta-head { margin-bottom: 20px; }
+.ta-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.ta-error { background: #fef2f2; color: #991b1b; padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; }
+.ta-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 16px; align-items: start; }
+.ta-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ta-card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; }
+.ta-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
+.ta button.ta-card { text-align: left; border-radius: 12px; padding: 16px; }
+.ta-stats strong { display: block; font-size: 26px; margin: 8px 0 2px; }
+.ta-toolbar nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: #6b7280; }
+.ta-toolbar nav button.on { border-bottom-color: #111; color: #111; font-weight: 600; }
+.ta-toolbar input { width: 260px; max-width: 100%; }
+.ta-scroll { overflow-x: auto; margin: 12px 0; }
+.ta table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ta th, .ta td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #eef0f2; vertical-align: middle; }
+.ta th { background: #f9fafb; font-weight: 500; color: #4b5563; }
+.ta td:last-child { white-space: nowrap; }
+.ta-pill { font-style: normal; font-size: 12px; padding: 3px 8px; border-radius: 99px; background: #eff6ff; color: #1d4ed8; white-space: nowrap; }
+.ta-pill.completed { background: #dcfce7; color: #166534; }
+.ta-pill.cancelled { background: #fee2e2; color: #991b1b; }
+.ta-pages div { display: flex; gap: 8px; align-items: center; }
+.ta iframe { width: 100%; height: 130px; border: 0; border-radius: 8px; }
+.ta iframe.ta-big { height: 320px; }
+.ta-rows { margin: 0; }
+.ta-rows div { display: flex; justify-content: space-between; gap: 16px; padding: 7px 0; border-bottom: 1px solid #f1f2f4; }
+.ta-rows dt { color: #4b5563; }
+.ta-rows dd { margin: 0; font-weight: 600; text-align: right; }
+.ta-feed { list-style: none; margin: 0; padding: 0; }
+.ta .ta-feed button { display: flex; gap: 10px; border: 0; padding: 6px 0; text-align: left; font-size: 13px; background: none; }
+.ta-feed time { color: #6b7280; min-width: 88px; }
+.ta-modal { border: 0; padding: 0; border-radius: 14px; width: min(560px, 94vw); max-height: 88vh; }
+.ta-modal::backdrop { background: rgba(0, 0, 0, .45); }
+.ta-modal-box { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.ta-modal header { display: flex; justify-content: space-between; align-items: center; }
+.ta-modal h3 { margin: 0; }
+.ta-modal label { display: flex; flex-direction: column; gap: 6px; }
+.ta-modal label.ta-check { flex-direction: row; align-items: center; }
+.ta-heat { width: 100%; height: 360px; border-radius: 10px; }
+@media (max-width: 1200px) { .ta-grid { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { .ta { padding: 14px; } }

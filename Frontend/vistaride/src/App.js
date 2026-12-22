@@ -8,10 +8,13 @@ import BookingPage from './BookingPage/BookingPage';
 import TripLivePage from './BookingPage/TripLivePage';
 import TripCompletePage from './BookingPage/TripCompletePage';
 import EarningAndStatement from './Driver_Page/ApprovedDriverPage/EarningAndStatement';
+import TripsandActivity from './Driver_Page/ApprovedDriverPage/TripsandActivity';
+import TripRecorder from './reusable_Components/TripRecorder';
 
 function App() {
   return (
     <>
+      <TripRecorder />
       <Routes>
         <Route path="/" element={<PreloginLandingPage />} />
         <Route path="auth/signup" element={<SignupUser />} />
@@ -19,6 +22,7 @@ function App() {
         <Route path="go/home" element={<BookingPage />} />
         <Route path="driver/earnings" element={<EarningAndStatement />} />
         <Route path="/go/trip/live" element={<TripLivePage />} />
+        <Route path="/driver/trips" element={<TripsandActivity />} />
         <Route path="/go/trip/complete" element={<TripCompletePage />} />
       </Routes>
     </>

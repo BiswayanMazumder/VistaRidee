@@ -4863,6 +4863,7 @@ def init_db():
         ensure_onboarding_schema(conn)
         ensure_ride_schema(conn)
         init_driver_schema(conn)
+        ensure_audio_schema(conn)
         log.info("startup: database schema ready")
     except Exception:
         log.exception("startup: database schema setup failed")
@@ -6774,6 +6775,443 @@ def payout_settle_due():
     finally:
         if conn:
             conn.close()
+import csv
+from io import StringIO
+
+TRIP_WHEN = "COALESCE(t.completed_at, t.cancelled_at, t.requested_at)"
+TRIP_FROM = """
+FROM trips t
+JOIN app_users u ON u.id = t.rider_id
+LEFT JOIN trip_ratings r ON r.trip_id = t.id AND r.rater_id = t.rider_id
+LEFT JOIN ride_types rt ON rt.slug = t.ride_type
+"""
+TRIP_COLS = f"""
+t.trip_code, {TRIP_WHEN}, u.username, r.stars, t.pickup_address, t.pickup_lat, t.pickup_lng,
+t.drop_address, t.drop_lat, t.drop_lng, t.distance_km,
+EXTRACT(EPOCH FROM (t.completed_at - t.started_at)) / 60, t.duration_min,
+CASE WHEN t.status = 'completed' THEN t.driver_payout ELSE 0 END, t.tip, t.status,
+t.base_fare, t.distance_time_fare, t.surge_amount, t.toll, t.service_fee,
+t.cancelled_by, rt.name, r.comment, r.compliments, t.rider_note
+"""
+TRIP_SORTS = {
+    "newest": f"{TRIP_WHEN} DESC",
+    "oldest": f"{TRIP_WHEN} ASC",
+    "earnings": "t.driver_payout DESC",
+    "distance": "t.distance_km DESC NULLS LAST",
+}
+TRIP_TABS = {
+    "all": ["completed", "cancelled", "accepted", "arrived", "in_progress"],
+    "completed": ["completed"],
+    "cancelled": ["cancelled"],
+    "active": ["accepted", "arrived", "in_progress"],
+}
+
+
+def trip_range():
+    start = parse_iso_date(request.args.get("from")) or ist_week_start().date()
+    end = parse_iso_date(request.args.get("to")) or start + timedelta(days=6)
+    return start, end
+
+
+def trip_where(uid, with_tab=True):
+    start, end = trip_range()
+    sql = f"WHERE t.driver_id = %s AND ({TRIP_WHEN} AT TIME ZONE 'Asia/Kolkata')::date BETWEEN %s AND %s"
+    args = [uid, start, end]
+    q = (request.args.get("q") or "").strip()[:60].lstrip("#")
+    if q:
+        sql += " AND (t.trip_code ILIKE %s OR u.username ILIKE %s OR t.pickup_address ILIKE %s OR t.drop_address ILIKE %s)"
+        args += [f"%{q}%"] * 4
+    if request.args.get("tips") == "1":
+        sql += " AND t.tip > 0"
+    min_fare = request.args.get("min_fare", type=float)
+    if min_fare:
+        sql += " AND t.driver_payout >= %s"
+        args.append(min_fare)
+    if with_tab:
+        sql += " AND t.status = ANY(%s)"
+        args.append(TRIP_TABS.get(request.args.get("status"), TRIP_TABS["all"]))
+    return sql, args
+
+
+def trip_json(r):
+    return {
+        "code": r[0], "at": r[1].isoformat() if r[1] else None, "passenger": r[2], "stars": r[3],
+        "pickup": {"address": r[4], "lat": r[5], "lng": r[6]},
+        "drop": {"address": r[7], "lat": r[8], "lng": r[9]},
+        "distance_km": money(r[10]), "duration_min": round(float(r[11] or r[12] or 0)),
+        "payout": money(r[13]), "tip": money(r[14]), "status": r[15],
+        "base": money(r[16]), "distance_time": money(r[17]), "surge": money(r[18]),
+        "toll": money(r[19]), "service_fee": money(r[20]), "cancelled_by": r[21],
+        "ride_name": r[22] or "", "comment": r[23] or "", "compliments": r[24] or [], "note": r[25] or "",
+    }
+
+
+def no_store(payload):
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/driver/trips")
+@driver_only
+def driver_trips(conn, uid):
+    page = max(1, request.args.get("page", 1, type=int))
+    per_page = 7
+    order = TRIP_SORTS.get(request.args.get("sort"), TRIP_SORTS["newest"])
+    base_sql, base_args = trip_where(uid, with_tab=False)
+    sql, args = trip_where(uid)
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT t.status, COUNT(*) {TRIP_FROM} {base_sql} GROUP BY t.status", base_args)
+        by_status = dict(cur.fetchall())
+        counts = {k: sum(by_status.get(s, 0) for s in v) for k, v in TRIP_TABS.items()}
+        total = counts.get(request.args.get("status"), counts["all"])
+        pages = max(1, math.ceil(total / per_page))
+        page = min(page, pages)
+        cur.execute(
+            f"SELECT {TRIP_COLS} {TRIP_FROM} {sql} ORDER BY {order} LIMIT %s OFFSET %s",
+            args + [per_page, (page - 1) * per_page],
+        )
+        items = [trip_json(r) for r in cur.fetchall()]
+    return no_store({"ok": True, "items": items, "counts": counts, "total": total,
+                     "page": page, "pages": pages, "per_page": per_page})
+
+
+@app.get("/api/driver/activity")
+@driver_only
+def driver_activity(conn, uid):
+    start, end = trip_range()
+    begin = datetime(start.year, start.month, start.day, tzinfo=IST)
+    finish = datetime(end.year, end.month, end.day, tzinfo=IST) + timedelta(days=1)
+    where = f"WHERE t.driver_id = %s AND {TRIP_WHEN} >= %s AND {TRIP_WHEN} < %s"
+    args = (uid, begin, finish)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT COUNT(*) FILTER (WHERE status = 'completed'),
+                   COUNT(*) FILTER (WHERE status = 'cancelled' AND cancelled_by = 'driver'),
+                   COUNT(*) FILTER (WHERE status = 'cancelled' AND cancelled_by <> 'driver'),
+                   COALESCE(SUM(distance_km) FILTER (WHERE status = 'completed'), 0),
+                   COALESCE(SUM(driver_payout) FILTER (WHERE status = 'completed'), 0),
+                   COALESCE(SUM(tip) FILTER (WHERE status = 'completed'), 0),
+                   COALESCE(SUM(EXTRACT(EPOCH FROM (completed_at - started_at))), 0)
+            FROM trips t {where}
+            """,
+            args,
+        )
+        done, by_driver, by_other, km, earned, tips, driving = cur.fetchone()
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(GREATEST(EXTRACT(EPOCH FROM (
+                LEAST(COALESCE(ended_at, NOW()), %s) - GREATEST(started_at, %s))), 0)), 0)
+            FROM driver_online_sessions WHERE driver_id = %s
+            """,
+            (finish, begin, uid),
+        )
+        online = cur.fetchone()[0]
+        cur.execute(f"SELECT {TRIP_COLS} {TRIP_FROM} {where} ORDER BY {TRIP_WHEN} DESC LIMIT 500", args)
+        trips = [trip_json(r) for r in cur.fetchall()]
+        cur.execute(
+            """
+            SELECT t.completed_at, 'Trip #' || t.trip_code || ' completed', t.trip_code
+            FROM trips t WHERE t.driver_id = %s AND t.status = 'completed'
+            UNION ALL
+            SELECT t.cancelled_at, 'Trip #' || t.trip_code || ' cancelled', t.trip_code
+            FROM trips t WHERE t.driver_id = %s AND t.status = 'cancelled'
+            UNION ALL
+            SELECT r.created_at, u.username || ' left a ' || r.stars || '★ review', t.trip_code
+            FROM trip_ratings r JOIN trips t ON t.id = r.trip_id JOIN app_users u ON u.id = r.rater_id
+            WHERE r.ratee_id = %s
+            ORDER BY 1 DESC NULLS LAST LIMIT 30
+            """,
+            (uid, uid, uid),
+        )
+        feed = [{"at": a.isoformat() if a else None, "text": t, "code": c} for a, t, c in cur.fetchall()]
+    completed_trips = [t for t in trips if t["status"] == "completed"]
+    return no_store({
+        "ok": True, "completed": done, "driver_cancelled": by_driver, "other_cancelled": by_other,
+        "distance_km": money(km), "earnings": money(earned), "tips": money(tips),
+        "driving_seconds": int(driving), "online_seconds": int(online),
+        "last_trip": completed_trips[0] if completed_trips else None,
+        "points": [t["pickup"] for t in completed_trips], "feed": feed,
+    })
+
+
+@app.get("/api/driver/trips/<trip_code>")
+@driver_only
+def driver_trip_detail(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {TRIP_COLS} {TRIP_FROM} WHERE t.driver_id = %s AND t.trip_code = %s",
+            (uid, trip_code),
+        )
+        row = cur.fetchone()
+    if not row:
+        return error("Trip not found.", 404)
+    return no_store({"ok": True, "trip": trip_json(row)})
+
+
+def csv_safe(value):
+    text = str(value)
+    return "'" + text if text.startswith(("=", "+", "-", "@")) else text
+
+
+@app.get("/api/driver/trips/export")
+@driver_only
+def driver_trips_export(conn, uid):
+    sql, args = trip_where(uid)
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {TRIP_COLS} {TRIP_FROM} {sql} ORDER BY {TRIP_WHEN} DESC LIMIT 5000", args)
+        rows = [trip_json(r) for r in cur.fetchall()]
+    out = StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["Trip ID", "Date (IST)", "Passenger", "Pickup", "Drop-off", "Distance km",
+                     "Duration min", "Payout INR", "Tip INR", "Rating", "Status"])
+    for t in rows:
+        when = datetime.fromisoformat(t["at"]).astimezone(IST).strftime("%Y-%m-%d %H:%M") if t["at"] else ""
+        writer.writerow([csv_safe(v) for v in (
+            t["code"], when, t["passenger"], t["pickup"]["address"], t["drop"]["address"],
+            t["distance_km"], t["duration_min"], t["payout"], t["tip"], t["stars"] or "", t["status"])])
+    start, _ = trip_range()
+    return no_store({"ok": True, "filename": f"vistaride-trips-{start.isoformat()}.csv", "csv": "\ufeff" + out.getvalue()})
+# ===========================================================================
+# TRIP AUDIO
+# ===========================================================================
+AUDIO_MAX_PART_BYTES = 2 * 1024 * 1024
+AUDIO_MAX_PARTS = 720                 # 6 hours of 30s parts
+AUDIO_UPLOAD_GRACE_MIN = 10           # late parts accepted after the ride ends
+AUDIO_RETENTION_DAYS = int(os.getenv("AUDIO_RETENTION_DAYS") or "30")
+AUDIO_SESSION_RE = re.compile(r"^[a-f0-9]{16}$")
+AUDIO_MIME_TYPES = ("audio/webm", "audio/mp4", "audio/ogg")
+
+
+def ensure_audio_schema(conn):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trip_audio_parts (
+                trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                user_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                mime_type TEXT NOT NULL,
+                content BYTEA NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (trip_id, user_id, session_id, seq)
+            )
+            """
+        )
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS audio_urls TEXT[]")
+    conn.commit()
+
+
+def audio_fernet():
+    key = os.getenv("AUDIO_ENC_KEY")
+    if not key:
+        raise ConfigError("AUDIO_ENC_KEY is not configured.")
+    try:
+        return Fernet(key.encode())
+    except (ValueError, TypeError):
+        raise ConfigError("AUDIO_ENC_KEY is invalid.")
+
+
+def audio_admin_allowed():
+    token = os.getenv("AUDIO_ADMIN_TOKEN") or ""
+    supplied = request.headers.get("X-Admin-Token", "")
+    return bool(token) and hmac.compare_digest(supplied.encode(), token.encode())
+
+
+@app.post("/api/trips/<trip_code>/audio")
+@session_required
+def trip_audio_upload(trip_code):
+    data = body_dict()
+    session_id = str(data.get("session_id") or "")
+    mime = str(data.get("mime_type") or "").split(";")[0].strip().lower()
+    seq = data.get("seq")
+    if (not AUDIO_SESSION_RE.match(session_id) or mime not in AUDIO_MIME_TYPES
+            or not isinstance(seq, int) or not 0 <= seq < AUDIO_MAX_PARTS):
+        return error("Invalid audio part.")
+    encoded = str(data.get("data") or "")
+    if len(encoded) > AUDIO_MAX_PART_BYTES * 4 // 3 + 4:
+        return error("Audio part is too large.", 413)
+    try:
+        audio = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return error("Invalid audio data.")
+    if not audio:
+        return error("Empty audio part.")
+
+    uid = int(g.session_user["user_id"])
+    conn = None
+    try:
+        conn = db_connect()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM trips
+                WHERE trip_code = %s AND (rider_id = %s OR driver_id = %s)
+                  AND (status = 'in_progress'
+                       OR (status = 'completed'
+                           AND completed_at > NOW() - make_interval(mins => %s)))
+                """,
+                (trip_code, uid, uid, AUDIO_UPLOAD_GRACE_MIN),
+            )
+            trip = cur.fetchone()
+            if not trip:
+                return error("This trip is not accepting audio.", 409)
+            cur.execute(
+                """
+                INSERT INTO trip_audio_parts
+                    (trip_id, user_id, session_id, seq, mime_type, content)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT DO NOTHING
+                """,
+                (trip[0], uid, session_id, seq, mime,
+                 psycopg2.Binary(audio_fernet().encrypt(audio))),
+            )
+            base = (os.getenv("PUBLIC_API_URL") or request.host_url).rstrip("/")
+            link = f"{base}/api/admin/trips/{trip_code}/audio/{session_id}"
+            cur.execute(
+                "UPDATE trips SET audio_urls = array_append(audio_urls, %s) "
+                "WHERE id = %s AND NOT (%s = ANY(COALESCE(audio_urls, '{}')))",
+                (link, trip[0], link),
+            )
+        conn.commit()
+        return jsonify({"ok": True, "seq": seq})
+    except ConfigError as e:
+        return error(str(e), 500)
+    except Exception:
+        log.exception("trip_audio: upload failed")
+        return error("Could not save audio.", 500)
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.get("/api/admin/trips/<trip_code>/audio")
+def trip_audio_list(trip_code):
+    if not audio_admin_allowed():
+        return error("Not allowed.", 403)
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT a.session_id, u.user_type, u.username, COUNT(*), MIN(a.created_at)
+                FROM trip_audio_parts a
+                JOIN trips t ON t.id = a.trip_id
+                JOIN app_users u ON u.id = a.user_id
+                WHERE t.trip_code = %s
+                GROUP BY 1, 2, 3 ORDER BY 5
+                """,
+                (trip_code,),
+            )
+            items = [
+                {"session_id": r[0], "role": r[1], "username": r[2],
+                 "parts": r[3], "started": r[4].isoformat()}
+                for r in cur.fetchall()
+            ]
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "recordings": items})
+
+
+@app.get("/api/admin/trips/<trip_code>/audio/<session_id>")
+def trip_audio_download(trip_code, session_id):
+    if not audio_admin_allowed():
+        return error("Not allowed.", 403)
+    if not AUDIO_SESSION_RE.match(session_id):
+        return error("Invalid recording id.")
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT a.content, a.mime_type FROM trip_audio_parts a
+                JOIN trips t ON t.id = a.trip_id
+                WHERE t.trip_code = %s AND a.session_id = %s
+                ORDER BY a.seq
+                """,
+                (trip_code, session_id),
+            )
+            rows = cur.fetchall()
+        if not rows:
+            return error("Recording not found.", 404)
+        f = audio_fernet()
+        audio = b"".join(f.decrypt(bytes(r[0])) for r in rows)
+    finally:
+        conn.close()
+    mime = rows[0][1]
+    ext = mime.split("/")[1]
+    return Response(audio, mimetype=mime, headers={
+        "Content-Disposition": f'attachment; filename="trip-audio-{session_id}.{ext}"',
+        "Cache-Control": "no-store",
+    })
+
+
+@app.get("/api/driver/trips/<trip_code>/audio")
+@driver_only
+def driver_trip_audio_list(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.session_id, u.user_type
+            FROM trip_audio_parts a
+            JOIN trips t ON t.id = a.trip_id
+            JOIN app_users u ON u.id = a.user_id
+            WHERE t.trip_code = %s AND t.driver_id = %s
+            GROUP BY a.session_id, u.user_type
+            ORDER BY MIN(a.created_at)
+            """,
+            (trip_code, uid),
+        )
+        items = [{"session_id": r[0], "role": r[1]} for r in cur.fetchall()]
+    return no_store({"ok": True, "recordings": items})
+
+
+@app.get("/api/driver/trips/<trip_code>/audio/<session_id>")
+@driver_only
+def driver_trip_audio_play(conn, uid, trip_code, session_id):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.content, a.mime_type FROM trip_audio_parts a
+            JOIN trips t ON t.id = a.trip_id
+            WHERE t.trip_code = %s AND t.driver_id = %s AND a.session_id = %s
+            ORDER BY a.seq
+            """,
+            (trip_code, uid, session_id),
+        )
+        rows = cur.fetchall()
+    if not rows:
+        return error("Recording not found.", 404)
+    f = audio_fernet()
+    audio = b"".join(f.decrypt(bytes(r[0])) for r in rows)
+    return no_store({"ok": True, "mime_type": rows[0][1], "data": base64.b64encode(audio).decode()})
+
+
+@app.post("/api/admin/trips/audio/purge")
+def trip_audio_purge():
+    """Run daily from cron."""
+    if not audio_admin_allowed():
+        return error("Not allowed.", 403)
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM trip_audio_parts WHERE created_at < NOW() - make_interval(days => %s)",
+                (AUDIO_RETENTION_DAYS,),
+            )
+            deleted = cur.rowcount
+            cur.execute(
+                "UPDATE trips t SET audio_urls = NULL WHERE audio_urls IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM trip_audio_parts a WHERE a.trip_id = t.id)"
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "deleted_parts": deleted})
+
+
 init_db()
 
 if __name__ == "__main__":
