@@ -5,7 +5,7 @@ import BookingPageHeader from './BookingPageHeader'
 import { apiGet, apiPost } from '../Components/StateTransfer'
 import { loadMaps } from './BookingPage'
 
-const BOOKING_PATH = '/go'
+const BOOKING_PATH = '/go/home'
 const POLL_MS = 3000
 const ROUTE_REFRESH_MS = 15000
 const CAR_ICON = 'https://d1a3f4spazzrp4.cloudfront.net/car-types/mapIconsStandard/car_general_hatch_2d.png'
