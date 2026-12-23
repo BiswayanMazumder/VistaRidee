@@ -2443,6 +2443,9 @@ def driver_heartbeat(conn, uid):
         status = row[0]
         cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
         prof = cur.fetchone()
+        if status == "online" and enforce_dues_limit(cur, uid):
+            conn.commit()
+            return error("Please pay your pending commission dues to go online.", 403)
     conn.commit()
 
     # Best effort: keep the surge supply index fresh (only idle drivers count as supply)
@@ -5709,7 +5712,39 @@ def lock_trip(cur, trip_code):
     trip["age"] = float(trip["age"] or 0)
     return trip
 
+def enforce_dues_limit(cur, uid):
+    """Takes an idle driver offline if dues exceed the limit. Returns True if over the limit."""
+    if driver_due(cur, uid) <= DRIVER_MAX_DUES:
+        return False
 
+    cur.execute(
+        "UPDATE driver_state SET status = 'offline', updated_at = NOW() "
+        "WHERE driver_id = %s AND status = 'online' RETURNING lat, lng",
+        (uid,),
+    )
+    pos = cur.fetchone()
+    if not pos:  # already offline, or on a trip (let them finish it)
+        return True
+
+    cur.execute(
+        "UPDATE driver_online_sessions SET ended_at = NOW() WHERE driver_id = %s AND ended_at IS NULL",
+        (uid,),
+    )
+    # delete rather than expire, so acceptance rate isn't penalised
+    cur.execute("DELETE FROM trip_offers WHERE driver_id = %s AND status = 'pending'", (uid,))
+    cur.execute(
+        "INSERT INTO notifications (user_id, kind, title, body) VALUES (%s, 'payment', %s, %s)",
+        (uid, "You are now offline",
+         f"Your commission dues are above ₹{DRIVER_MAX_DUES:.0f}. Pay them to go online."),
+    )
+    cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
+    prof = cur.fetchone()
+    if prof and prof[0] and pos[0] is not None:
+        try:
+            record_driver_heartbeat(get_redis(), str(uid), prof[0], pos[0], pos[1], available=False)
+        except Exception:
+            log.exception("dues limit: supply removal skipped")
+    return True
 def dispatch_candidates(cur, trip):
     """Online, fresh, same-type, idle drivers inside the hex rings, nearest ring first."""
     lat, lng = trip["pickup_lat"], trip["pickup_lng"]
@@ -5733,10 +5768,13 @@ def dispatch_candidates(cur, trip):
           AND NOT EXISTS (
                 SELECT 1 FROM trip_offers o2
                 WHERE o2.trip_id = %s AND o2.driver_id = ds.driver_id)
+                  AND (SELECT COALESCE(SUM(w.amount), 0) FROM wallet_ledger w
+                WHERE w.driver_id = ds.driver_id) >= -%s
         LIMIT 300
         """,
         (trip["ride_type"], float(DISPATCH_STALE_SEC),
-         lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta, trip["id"]),
+        lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta, trip["id"],
+         DRIVER_MAX_DUES),
     )
     out = []
     for driver_id, dlat, dlng in cur.fetchall():
@@ -6162,6 +6200,9 @@ def ride_request_rate(conn, uid, trip_code):
 @driver_only
 def driver_offers(conn, uid):
     with conn.cursor() as cur:
+        if enforce_dues_limit(cur, uid):
+            conn.commit()
+            return error("Please pay your pending commission dues to go online.", 403)
         cur.execute(
             """
             SELECT o.id, t.trip_code, t.pickup_address, t.drop_address, t.distance_km,
@@ -6205,6 +6246,9 @@ def driver_offers(conn, uid):
 @driver_only
 def driver_offer_accept(conn, uid, offer_id):
     with conn.cursor() as cur:
+        if enforce_dues_limit(cur, uid):
+            conn.commit()
+            return error("Please pay your pending commission dues to go online.", 403)
         cur.execute("SELECT trip_id FROM trip_offers WHERE id = %s AND driver_id = %s", (offer_id, uid))
         row = cur.fetchone()
         if not row:
@@ -6327,6 +6371,8 @@ def _free_driver(cur, uid):
     pos = cur.fetchone()
     cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
     prof = cur.fetchone()
+    if enforce_dues_limit(cur, uid):
+        pos = None  # stops _supply_back_online from re-adding them
     return pos, (prof[0] if prof else None)
 
 
@@ -6447,6 +6493,7 @@ def driver_trip_complete(conn, uid, trip_code):
             (uid, entry, amount, trip["id"]),
         )
         pos, ride_type = _free_driver(cur, uid)
+        went_offline = driver_due(cur, uid) > DRIVER_MAX_DUES
     conn.commit()
     invalidate_driver_overview(uid)
     _supply_back_online(uid, pos, ride_type)
