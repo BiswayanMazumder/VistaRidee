@@ -293,6 +293,22 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
     return trip.driver_lat != null && trip.driver_lng != null ? { lat: trip.driver_lat, lng: trip.driver_lng } : null
   }, [gps, trip.driver_lat, trip.driver_lng])
 
+  const waiting = trip.waiting
+  const [waitSec, setWaitSec] = useState(0)
+
+  useEffect(() => {
+    if (!waiting) return undefined
+    setWaitSec(waiting.seconds)
+    if (stage !== 'arrived') return undefined
+    const t = setInterval(() => setWaitSec((s) => s + 1), 1000)
+    return () => clearInterval(t)
+  }, [waiting, stage])
+
+  const freeLeft = waiting ? Math.max(waiting.free_seconds - waitSec, 0) : 0
+  const liveFee = waiting
+    ? Math.max(Math.floor((waitSec - waiting.free_seconds) / 60), 0) * waiting.rate_per_min
+    : 0
+
   const toDrop = stage === 'in_progress'
   const target = toDrop ? trip.drop : trip.pickup
   const route = useRoute(stage === 'arrived' ? null : driver, target, 20000)
@@ -355,6 +371,25 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
               <span>{trip.rider_trips} trips</span>
             </div>
           </div>
+
+          {stage === 'arrived' && waiting && (
+            <p className="dtf-note" role="timer">
+              {freeLeft > 0
+                ? `Free waiting: ${Math.floor(freeLeft / 60)}:${String(freeLeft % 60).padStart(2, '0')} left`
+                : `Waiting charge: ${money(liveFee)}`}
+            </p>
+          )}
+
+          {stage === 'in_progress' && trip.collect_cash > 0 && (
+            <p className="dtf-note">
+              <strong>Collect {money(trip.collect_cash)} in cash at drop-off</strong>
+              {trip.payment_method === 'online'
+                ? ' (waiting charge only, the fare is already paid online)'
+                : waiting && waiting.fee > 0
+                  ? ` (includes ${money(waiting.fee)} waiting charge)`
+                  : ''}
+            </p>
+          )}
 
           <div className="dtf-facts">
             <div><span>Trip Type</span><strong>{trip.ride_name || '—'}</strong></div>
@@ -643,6 +678,16 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
               {summary.distance_km} km{summary.tip > 0 ? ` • includes ${money(summary.tip)} tip` : ''}
             </p>
             <p className="dtf-muted">{summary.pickup} → {summary.drop}</p>
+            {summary.waiting_fee > 0 && (
+              <p className="dtf-muted">Fare includes {money(summary.waiting_fee)} waiting charge</p>
+            )}
+            <p className="dtf-note">
+              <strong>
+                {summary.collect_cash > 0
+                  ? `Collect ${money(summary.collect_cash)} in cash`
+                  : 'Paid online. Do not collect cash.'}
+              </strong>
+            </p>
             <button type="button" className="dtf-primary" onClick={() => { setSummary(null); cb.current.onChange() }}>
               Done
             </button>

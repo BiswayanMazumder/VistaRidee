@@ -129,6 +129,22 @@ const TripLivePage = () => {
   const dLat = driver ? driver.lat : null
   const dLng = driver ? driver.lng : null
   const tripKey = trip ? [trip.pickup.lat, trip.pickup.lng, trip.drop.lat, trip.drop.lng].join(',') : ''
+  const waiting = trip && trip.waiting
+  const [waitSec, setWaitSec] = useState(0)
+
+  useEffect(() => {
+    if (!waiting) return undefined
+    setWaitSec(waiting.seconds)
+    if (status !== 'arrived') return undefined
+    const t = setInterval(() => setWaitSec((s) => s + 1), 1000)
+    return () => clearInterval(t)
+  }, [waiting, status])
+
+  const freeLeft = waiting ? Math.max(waiting.free_seconds - waitSec, 0) : 0
+  const liveFee = waiting
+    ? Math.max(Math.floor((waitSec - waiting.free_seconds) / 60), 0) * waiting.rate_per_min
+    : 0
+  const billedWait = status === 'in_progress' && waiting ? waiting.fee : 0
 
   useEffect(() => {
     if (!mapReady || !trip) return
@@ -339,6 +355,20 @@ const TripLivePage = () => {
                   </div>
                 )}
 
+                {status === 'arrived' && waiting && (
+                  <div className="vt-box" role="timer">
+                    <div className="vt-box-title">
+                      {freeLeft > 0
+                        ? `Free waiting: ${Math.floor(freeLeft / 60)}:${String(freeLeft % 60).padStart(2, '0')} left`
+                        : `Waiting charge: ₹${liveFee.toFixed(2)}`}
+                    </div>
+                    <p className="vt-muted">
+                      After {waiting.free_seconds / 60} minutes, waiting costs ₹{waiting.rate_per_min} per minute.
+                      {trip.payment_method === 'online' && ' Pay this charge in cash to your driver at drop-off.'}
+                    </p>
+                  </div>
+                )}
+
                 {searching && (
                   <div className="vt-box vt-searching">
                     <div className="vt-spinner" />
@@ -428,8 +458,15 @@ const TripLivePage = () => {
                     </div>
                     <div className="vt-pay">
                       {trip.payment_method === 'online'
-                        ? `💳 ₹${trip.fare.toFixed(2)} • Paid online`
+                        ? `💳 ₹${(trip.fare - billedWait).toFixed(2)} • Paid online`
                         : `💵 ₹${trip.fare.toFixed(2)} • Pay cash to driver`}
+                      {billedWait > 0 && (
+                        <div className="vt-muted">
+                          {trip.payment_method === 'online'
+                            ? `Pay ₹${billedWait.toFixed(2)} waiting charge in cash at drop-off`
+                            : `Includes ₹${billedWait.toFixed(2)} waiting charge`}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

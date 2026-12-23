@@ -5933,7 +5933,10 @@ def trip_details(cur, trip):
     r = cur.fetchone()
     total = float(r[8] or 0)
     known = sum(float(x or 0) for x in (r[12], r[13], r[14], r[15], r[16]))
+    waiting = waiting_info(cur, trip["trip_code"])
+    billed_wait = waiting["fee"] if trip["status"] in ("in_progress", "completed") else 0
     return {
+        "waiting": waiting,
         "pickup": {"address": r[0], "lat": r[1], "lng": r[2]},
         "drop": {"address": r[3], "lat": r[4], "lng": r[5]},
         "distance_km": money(r[6]),
@@ -5945,7 +5948,8 @@ def trip_details(cur, trip):
         "breakdown": {
             "base": money(r[12]), "distance_time": money(r[13]), "surge": money(r[14]),
             "toll": money(r[15]), "booking_fee": money(r[16]),
-            "taxes": round(max(0.0, total - known), 2),
+            "waiting": billed_wait,
+            "taxes": round(max(0.0, total - known - billed_wait), 2),
         },
         "cancellation_fee": money(r[17]),
         "rated": bool(r[18]),
@@ -6320,6 +6324,29 @@ def driver_offer_reject(conn, uid, offer_id):
             return error("Offer not found or already answered.", 404)
     conn.commit()
     return jsonify({"ok": True})
+WAIT_FREE_MIN = int(os.getenv("WAIT_FREE_MIN") or "2")
+WAIT_RATE_PER_MIN = int(os.getenv("WAIT_RATE_PER_MIN") or "1")
+
+
+def waiting_info(cur, trip_code):
+    cur.execute(
+        "SELECT status, waiting_fee, waiting_minutes, "
+        "EXTRACT(EPOCH FROM (COALESCE(started_at, NOW()) - arrived_at)) "
+        "FROM trips WHERE trip_code = %s",
+        (trip_code,),
+    )
+    status, fee, mins, secs = cur.fetchone()
+    secs = max(0, int(float(secs or 0)))
+    if status == "arrived":  # live value, not billed yet
+        mins = max(secs // 60 - WAIT_FREE_MIN, 0)
+        fee = mins * WAIT_RATE_PER_MIN
+    return {
+        "seconds": secs,
+        "free_seconds": WAIT_FREE_MIN * 60,
+        "rate_per_min": WAIT_RATE_PER_MIN,
+        "minutes": mins,
+        "fee": money(fee),
+    }
 # ===========================================================================
 # DRIVER ACTIVE TRIP: arrived -> PIN -> start -> complete
 # ===========================================================================
@@ -6349,7 +6376,9 @@ def driver_active_trip(cur, uid):
     r = cur.fetchone()
     if not r:
         return None
+    waiting = waiting_info(cur, r[0])
     return {
+        "waiting": waiting,
         "trip_code": r[0], "status": r[1],
         "pickup": {"address": r[2], "lat": r[3], "lng": r[4]},
         "drop": {"address": r[5], "lat": r[6], "lng": r[7]},
@@ -6360,7 +6389,7 @@ def driver_active_trip(cur, uid):
         "rider_trips": int(r[17] or 0),
         "driver_lat": r[18], "driver_lng": r[19],
         "payment_method": r[20],
-        "collect_cash": money(r[21]) if r[20] == "cash" else 0,
+        "collect_cash": money(r[21]) if r[20] == "cash" else waiting["fee"],
     }
 
 
@@ -6455,7 +6484,19 @@ def driver_trip_start(conn, uid, trip_code):
                 except Exception:
                     log.exception("trip_start: could not count failed PIN")
                 return error("Incorrect PIN. Ask the rider to check their PIN.", 400)
-            cur.execute("UPDATE trips SET status = 'in_progress', started_at = NOW() WHERE id = %s", (trip["id"],))
+            cur.execute(
+                """
+                UPDATE trips t SET status = 'in_progress', started_at = NOW(),
+                    waiting_minutes = w.mins,
+                    waiting_fee = w.mins * %s,
+                    rider_total = COALESCE(t.rider_total, 0) + w.mins * %s
+                FROM (SELECT GREATEST(FLOOR(EXTRACT(EPOCH FROM
+                             (NOW() - COALESCE(arrived_at, NOW()))) / 60) - %s, 0)::int AS mins
+                      FROM trips WHERE id = %s) w
+                WHERE t.id = %s
+                """,
+                (WAIT_RATE_PER_MIN, WAIT_RATE_PER_MIN, WAIT_FREE_MIN, trip["id"], trip["id"]),
+            )
             payload = driver_active_trip(cur, uid)
     conn.commit()
     try:
@@ -6483,10 +6524,10 @@ def driver_trip_complete(conn, uid, trip_code):
             (trip["id"],),
         )
         payout, tip, dist, pickup_addr, drop_addr, rider_total = cur.fetchone()
-        cur.execute("SELECT payment_method FROM trips WHERE id = %s", (trip["id"],))
-        method = cur.fetchone()[0]
-        if method == "online":
-            entry, amount = "trip", payout - tip
+        cur.execute("SELECT payment_method, waiting_fee FROM trips WHERE id = %s", (trip["id"],))
+        method, waiting_fee = cur.fetchone()
+        if method == "online":  # driver keeps the waiting cash, so deduct it from his credit
+            entry, amount = "trip", payout - tip - waiting_fee
         else:  # driver already holds the cash, so he owes the commission
             entry, amount = "fee", -((rider_total or 0) - (payout - tip))
         cur.execute(
@@ -6504,7 +6545,8 @@ def driver_trip_complete(conn, uid, trip_code):
         "summary": {
             "trip_code": trip_code,
             "payment_method": method,
-            "collect_cash": money(rider_total) if method == "cash" else 0,
+            "collect_cash": money(rider_total) if method == "cash" else money(waiting_fee),
+            "waiting_fee": money(waiting_fee),
             "fare": money(rider_total if rider_total is not None else payout),
             "payout": money(payout), "tip": money(tip),
             "distance_km": money(dist), "pickup": pickup_addr, "drop": drop_addr,
@@ -7355,6 +7397,9 @@ def ensure_payment_schema(conn):
             )
             """
         )
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS arrived_at TIMESTAMPTZ")
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS waiting_minutes INTEGER NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS waiting_fee NUMERIC(10,2) NOT NULL DEFAULT 0")
     conn.commit()
     log.info("startup: payment schema ready")
 
