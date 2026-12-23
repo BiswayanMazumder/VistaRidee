@@ -8,3 +8,4 @@ h3
 cryptography>=46.0
 leaflet
 reportlab
+stripe

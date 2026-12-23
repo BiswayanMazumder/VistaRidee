@@ -7,6 +7,7 @@ import DriverTripFlow from './DriverTripFlow'
 import './driver_page.css'
 import TripRecordings from '../../reusable_Components/TripRecordings'
 import { apiRequest } from '../../Components/StateTransfer'
+import DriverPaymentBanner from './DriverPaymentBanner'
 
 const call = async (path) => {
   const res = await apiRequest(path)
@@ -18,7 +19,7 @@ const OFFER_SELECTOR = '[data-trip-offer], [class*="trip-offer"], [class*="offer
 const SOUND_URL = 'https://bvwmneprvqi5ertr.public.blob.vercel-storage.com/Amazon%20oncall%20paging%20sound%20-%20%E2%80%9CCrazy%E2%80%9D%20%F0%9F%98%A2.mp3'
 
 const NAV = [
-  { key: 'overview', label: 'Overview', path: '/driver/overview', icon: 'M3 11l9-8 9 8M5 10v10h14V10M10 20v-6h4v6' },
+  { key: 'overview', label: 'Overview', path: '/go/home', icon: 'M3 11l9-8 9 8M5 10v10h14V10M10 20v-6h4v6' },
   { key: 'earnings', label: 'Earnings & Statements', path: '/driver/earnings', icon: 'M6 3h12v18l-3-2-3 2-3-2-3 2V3zM9 8h6M9 12h6' },
   { key: 'trips', label: 'Trips & Activity', path: '/driver/trips', icon: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21c0-4 4-6 8-6s8 2 8 6' },
   { key: 'vehicles', label: 'Vehicles & Documents', path: '/driver/vehicles', icon: 'M5 16l1.5-6h11L19 16M3 16h18v3H3zM7 19v2M17 19v2' },
@@ -148,7 +149,7 @@ const TripsandActivity = () => {
 
   const loadOverview = useCallback(async (refresh = false) => {
     try {
-      setOverview(await call(`/api/driver/overview${refresh ? '?refresh=1' : ''}`))
+      setOverview(await call(`/api/go/home${refresh ? '?refresh=1' : ''}`))
     } catch (e) {
       setError(e.message)
     }
@@ -364,7 +365,11 @@ const TripsandActivity = () => {
                           <td>{t.passenger}{t.stars ? ` • ${t.stars}★` : ''}</td>
                           <td>{short(t.pickup.address)} → {short(t.drop.address)}</td>
                           <td>{t.distance_km} km • {t.duration_min}m</td>
-                          <td>{inr(t.payout)}{t.tip > 0 && <small>incl. {inr(t.tip)} tip</small>}</td>
+                          <td>
+                            {inr(t.payout)}
+                            <small>{t.payment_method === 'online' ? 'Paid online' : 'Cash trip'}</small>
+                            {t.tip > 0 && <small>incl. {inr(t.tip)} tip</small>}
+                          </td>
                           <td><em className={`ta-pill ${t.status}`}>{cap(t.status)}</em></td>
                           <td>
                             <button className="ta-link" onClick={() => openTrip(t.code, 'route')}>View Route</button>
@@ -464,10 +469,12 @@ const TripsandActivity = () => {
                 ['Date', `${day(trip.at)}, ${time(trip.at)}`],
                 ['Passenger', trip.passenger],
                 ['Ride type', trip.ride_name || '-'],
+                ['Payment', trip.payment_method === 'online' ? 'Online' : 'Cash'],
+                ['Rider fare', inr(trip.fare)],
                 ['Pick-up', trip.pickup.address],
                 ['Drop-off', trip.drop.address],
                 ['Distance / Duration', `${trip.distance_km} km • ${trip.duration_min}m`],
-                ...(trip.status === 'completed' ? [['Base fare', inr(trip.base)], ['Distance and time', inr(trip.distance_time)], ['Surge', inr(trip.surge)], ['Toll', inr(trip.toll)], ['Tip', inr(trip.tip)], ['Service fee', `- ${inr(trip.service_fee)}`], ['You earned', inr(trip.payout)]] : []),
+                ...(trip.status === 'completed' ? [['Base fare', inr(trip.base)], ['Distance and time', inr(trip.distance_time)], ['Surge', inr(trip.surge)], ['Toll', inr(trip.toll)], ['Tip', inr(trip.tip)], ['Vistaride commission', `- ${inr(trip.service_fee)}`], ['You earned', inr(trip.payout)]] : []),
                 ['Rating', trip.stars ? `${trip.stars} ★` : 'Not rated'],
                 ...(trip.comment ? [['Comment', trip.comment]] : []),
                 ...(trip.compliments.length ? [['Compliments', trip.compliments.join(', ')]] : []),
@@ -503,6 +510,7 @@ const TripsandActivity = () => {
           )}
         </main>
       </div>
+      {overview && overview.driver.can_go_online && <DriverPaymentBanner />}
       {overview && overview.driver.can_go_online && (
         <DriverTripFlow
           online={status !== 'offline'}

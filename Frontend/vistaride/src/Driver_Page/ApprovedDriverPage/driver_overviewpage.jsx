@@ -4,6 +4,8 @@ import Driverpageheader from './driverpageheader'
 import './driver_page.css'
 import { apiRequest } from '../../Components/StateTransfer'
 import DriverTripFlow from './DriverTripFlow'
+import DriverDues from './DriverDues'
+import DriverPaymentBanner from './DriverPaymentBanner'
 
 const call = (path, options) => apiRequest(path, options)
 
@@ -811,7 +813,7 @@ const Driver_overviewpage = () => {
                             <th>Vehicle</th>
                             <th>Fare</th>
                             <th>Tip</th>
-                            <th>Total</th>
+                            <th>You earned</th>
                             <th>Status</th>
                           </tr>
                         </thead>
@@ -824,9 +826,11 @@ const Driver_overviewpage = () => {
                                 {t.pickup} to {t.drop} • {t.distance_km} km
                               </td>
                               <td data-label="Vehicle">{t.vehicle || '—'}</td>
-                              <td data-label="Fare">{inr(t.fare)}</td>
+                              <td data-label="Fare">
+                                {inr(t.fare)} ({t.payment_method === 'online' ? 'Online' : 'Cash'})
+                              </td>
                               <td data-label="Tip">{t.tip > 0 ? inr(t.tip) : '--'}</td>
-                              <td data-label="Total" className="dov-strong">
+                              <td data-label="You earned" className="dov-strong">
                                 {inr(t.total)}
                               </td>
                               <td data-label="Status" className="dov-nowrap">
@@ -849,6 +853,8 @@ const Driver_overviewpage = () => {
                 </div>
 
                 <div className="dov-col">
+                  <DriverDues refreshKey={data.generated_at} onPaid={() => load(true)} />
+
                   <div className="dov-card">
                     <h3>Instant Pay</h3>
                     <div className="dov-row">
@@ -942,6 +948,7 @@ const Driver_overviewpage = () => {
           )}
         </main>
       </div>
+      {data && data.driver.can_go_online && <DriverPaymentBanner />}
       {data && data.driver.can_go_online && (
         <DriverTripFlow
           online={data.driver.status !== 'offline'}

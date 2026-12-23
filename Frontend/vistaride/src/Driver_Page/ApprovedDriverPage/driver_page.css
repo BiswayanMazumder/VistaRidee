@@ -1673,3 +1673,10 @@
 .ta-heat { width: 100%; height: 360px; border-radius: 10px; }
 @media (max-width: 1200px) { .ta-grid { grid-template-columns: 1fr; } }
 @media (max-width: 900px) { .ta { padding: 14px; } }
+.dov-paybanner { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 10000; display: flex; align-items: center; gap: 14px; width: max-content; max-width: calc(100% - 24px); padding: 12px 18px; border-radius: 10px; color: #fff; }
+.dov-paybanner.cash { background: #000; }
+.dov-paybanner.online { background: #0a7d3b; }
+.dov-paybanner button { border: 0; border-radius: 6px; padding: 6px 12px; background: #fff; color: #000; cursor: pointer; }
+.dov-dues { border: 2px solid #b45309; }
+.dov-dues-amount { font-size: 28px; font-weight: 700; margin: 6px 0; }
+.dov-dues-error { color: #b91c1c; }

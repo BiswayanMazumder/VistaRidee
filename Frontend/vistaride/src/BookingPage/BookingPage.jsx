@@ -20,6 +20,7 @@ const DRIVER_POLL_MS = 5000
 const AVAIL_POLL_MS = 3000
 const TRIP_POLL_MS = 2500
 const CDN = 'https://d1a3f4spazzrp4.cloudfront.net/car-types/'
+const SNAPSHOT_KEY = 'vr-booking'
 
 const DRIVER_ICONS = {
   hatch: CDN + 'mapIconsStandard/car_general_hatch_2d.png',
@@ -403,6 +404,11 @@ const BookingPage = () => {
       const [tripCode, setTripCode] = useState(null)
   const [matched, setMatched] = useState(null)
   const [requestError, setRequestError] = useState('')
+  const [payMethod, setPayMethod] = useState('cash')
+  const [payNote, setPayNote] = useState('')
+  const confirmedRef = useRef(false)
+  const pathRef = useRef(null)
+  const [paying, setPaying] = useState(false)
   const selectedIdRef = useRef(null)
   const requestedRef = useRef(false)
 
@@ -434,6 +440,25 @@ const BookingPage = () => {
 
   const navigate = useNavigate()
 
+  const restoreBooking = useCallback(() => {
+    try {
+      const s = JSON.parse(sessionStorage.getItem(SNAPSHOT_KEY))
+      if (!s) return
+      firstFixRef.current = false // stop GPS from moving the map off the route
+      pathRef.current = s.path
+      setPickup(s.pickup)
+      setDrop(s.drop)
+      setPickupText(s.pickupText)
+      setDropText(s.dropText)
+      setRoute(s.route)
+      setRides(s.rides.map((r) => ({ ...r, arrival: r.arrival ? new Date(r.arrival) : null })))
+      setSelectedId(s.selectedId)
+      setPayMethod(s.payMethod)
+    } catch (e) {
+      console.warn('Could not restore booking:', e)
+    }
+  }, [])
+
   useEffect(() => {
     if (profile !== 'rider') return undefined
     let cancelled = false
@@ -444,6 +469,10 @@ const BookingPage = () => {
           navigate('/go/trip/complete?code=' + d.trip_code, { replace: true })
         } else if (['accepted', 'arrived', 'in_progress'].includes(d.status)) {
           navigate('/go/trip/live?code=' + d.trip_code, { replace: true })
+        } else if (d.status === 'requested') {
+          restoreBooking()
+          setTripCode(d.trip_code)
+          setRequested(true)
         }
       })
       .catch(() => {})
@@ -454,6 +483,47 @@ const BookingPage = () => {
 
   useEffect(() => {
     document.title = 'Request a ride with Vistaride'
+  }, [])
+
+  useEffect(() => {
+    if (profile !== 'rider' || confirmedRef.current) return
+    const params = new URLSearchParams(window.location.search)
+    const sessionId = params.get('session_id')
+    const pay = params.get('pay')
+    if (!pay) return
+    confirmedRef.current = true
+    navigate(window.location.pathname, { replace: true })
+    restoreBooking()
+    if (pay === 'cancelled') {
+      setPayNote('Payment cancelled. No ride was booked.')
+      return
+    }
+    requestedRef.current = true
+    setRequested(true) // same screen as cash, straight away
+
+    const stopSearching = (message) => {
+      requestedRef.current = false
+      setRequested(false)
+      setPayNote(message)
+    }
+    apiPost('/api/payments/confirm', { session_id: sessionId })
+      .then((d) => {
+        if (d.status === 'refunded' || d.status === 'cancelled') {
+          stopSearching('The ride could not be booked. Your payment is being refunded.')
+          return
+        }
+        setTripCode(d.trip_code)
+      })
+      .catch((e) => stopSearching(e.message || 'Could not confirm the payment. If money was deducted, it will be refunded.'))
+  }, [profile, navigate, restoreBooking])
+
+  // Browser "Back" from Stripe can restore a frozen page
+  useEffect(() => {
+    const onShow = (e) => {
+      if (e.persisted) window.location.reload()
+    }
+    window.addEventListener('pageshow', onShow)
+    return () => window.removeEventListener('pageshow', onShow)
   }, [])
 
   useEffect(() => {
@@ -674,16 +744,33 @@ const BookingPage = () => {
     requestedRef.current = true
     setRequested(true)
     try {
-      const data = await apiPost('/api/rides/request', {
+      const booking = {
         quote_id: route.quoteId,
         ride_id: selected.id,
         pickup: { lat: pickup.lat, lng: pickup.lng, address: pickup.address },
         drop: { lat: drop.lat, lng: drop.lng, address: drop.address },
-      })
+      }
+      try {
+        sessionStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
+          pickup, drop, pickupText, dropText, route, rides, payMethod,
+          selectedId: selected.id,
+          path: pathRef.current,
+        }))
+      } catch (e) {
+        console.warn('Could not save booking:', e)
+      }
+      if (payMethod === 'online') {
+        setPaying(true)
+        const pay = await apiPost('/api/payments/checkout', { ...booking, return_path: window.location.pathname })
+        window.location.assign(pay.url)
+        return
+      }
+      const data = await apiPost('/api/rides/request', booking)
       setTripCode(data.trip_code)
     } catch (e) {
       requestedRef.current = false
       setRequested(false)
+      setPaying(false)
       setRequestError(e && e.message ? e.message : 'Could not request a ride')
     }
   }
@@ -697,7 +784,8 @@ const BookingPage = () => {
     setRequestError('')
     if (!code) return
     try {
-      await apiPost('/api/rides/request/' + code + '/cancel', {})
+      const res = await apiPost('/api/rides/request/' + code + '/cancel', {})
+      setPayNote(res.refunded ? 'Ride cancelled. Your payment is being refunded.' : '')
     } catch (e) {
       console.error('Cancel error:', e)
     }
@@ -721,6 +809,7 @@ const BookingPage = () => {
           setRequested(false)
           setTripCode(null)
           if (data.reason === 'no_drivers') setNoCars(true)
+          setPayNote(data.paid_online ? 'Your payment is being refunded.' : '')
           return
         }
       } catch (e) {
@@ -871,6 +960,7 @@ const BookingPage = () => {
   const handleSearch = async () => {
     if (requestedRef.current) return
     setError('')
+    setPayNote('')
     setRequested(false)
     setNoCars(false)
     if (!pickup || !drop) {
@@ -925,7 +1015,8 @@ const BookingPage = () => {
         .filter(Boolean)
       if (!list.length) throw new Error('No prices returned')
 
-      drawRoute(r.overview_path, pickup, drop)
+      pathRef.current = r.overview_path.map((p) => p.toJSON())
+      drawRoute(pathRef.current, pickup, drop)
       setRoute({
         distanceKm: quote.route.distance_km,
         durationMin: Math.round(quote.route.traffic_duration_min),
@@ -959,7 +1050,13 @@ const BookingPage = () => {
       }
     }, 80)
     return () => clearTimeout(t)
-  }, [route])
+  }, [route, mapReady])
+
+  // redraw the route after returning from Stripe or refreshing
+  useEffect(() => {
+    if (!mapReady || !route || !pickup || !drop || !pathRef.current || polylineRef.current) return
+    drawRoute(pathRef.current, pickup, drop)
+  }, [mapReady, route]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const selected = rides.find((r) => r.id === selectedId)
 
@@ -1046,6 +1143,12 @@ const BookingPage = () => {
     <>
       <div>
         <BookingPageHeader />
+        {!hasRides && (payNote || requested) && (
+          <div className="vr-paynote" role="status">
+            <span>{payNote || 'Finding your driver...'}</span>
+            {requested && !hasRides && tripCode && <button onClick={handleCancel}>Cancel ride</button>}
+          </div>
+        )}
         <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
           <div className={'vr-panel' + (requested ? ' vr-locked' : '')}>
             <div className="vr-mobile-top">
@@ -1099,6 +1202,7 @@ const BookingPage = () => {
                             {requestError && (
                 <div className="vr-nocars" role="alert">{requestError}</div>
               )}
+              {payNote && <div className="vr-nocars" role="alert">{payNote}</div>}
               <div className="vr-rides-list">
                 {rides.map((ride, i) => {
                   const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
@@ -1160,11 +1264,17 @@ const BookingPage = () => {
               )}
               <div className="vr-requestbar">
                 <div className="vr-pay">
-                  <span className="vr-pay-icon">💵</span>
-                  <span>Cash</span>
-                  <svg className="vr-pay-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#000" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M9 6l6 6-6 6" />
-                  </svg>
+                  <span className="vr-pay-icon">{payMethod === 'cash' ? '💵' : '💳'}</span>
+                  <select
+                    className="vr-pay-select"
+                    aria-label="Payment method"
+                    value={payMethod}
+                    disabled={requested}
+                    onChange={(e) => setPayMethod(e.target.value)}
+                  >
+                    <option value="cash">Cash</option>
+                    <option value="online">Pay online</option>
+                  </select>
                 </div>
                 <button
                   className="vr-request"
@@ -1176,7 +1286,7 @@ const BookingPage = () => {
                     : matched
                     ? 'Driver on the way'
                     : requested
-                    ? 'Finding your driver...'
+                    ? paying ? 'Opening payment...' : 'Finding your driver...'
                     : `Request ${selected.name}`}
                 </button>
                 {requested && (

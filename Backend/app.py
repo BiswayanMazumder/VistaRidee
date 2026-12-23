@@ -4221,6 +4221,10 @@ def driver_set_status(conn, uid):
                 return jsonify({"ok": True, "status": "on_trip"})
             return error("Finish your current trip before going offline.", 409)
 
+        if want_online and driver_due(cur, uid) > DRIVER_MAX_DUES:
+            conn.rollback()
+            return error("Please pay your pending commission dues to go online.", 403)
+
         new_status = "online" if want_online else "offline"
         cur.execute(
             """
@@ -4369,11 +4373,13 @@ def weekly_aggregates(cur, uid, d_from, d_to):
         """
         SELECT date_trunc('week', completed_at AT TIME ZONE 'Asia/Kolkata')::date,
                COUNT(*),
-               COALESCE(SUM(base_fare + distance_time_fare), 0),
+               COALESCE(SUM(CASE WHEN commission_rate IS NULL THEN base_fare + distance_time_fare
+                                 ELSE rider_total - surge_amount - toll END), 0),
                COALESCE(SUM(tip), 0),
                COALESCE(SUM(surge_amount), 0),
                COALESCE(SUM(toll), 0),
-               COALESCE(SUM(service_fee), 0)
+               COALESCE(SUM(CASE WHEN commission_rate IS NULL THEN service_fee
+                                 ELSE rider_total + tip - driver_payout END), 0)
         FROM trips
         WHERE driver_id = %s AND status = 'completed'
           AND (completed_at AT TIME ZONE 'Asia/Kolkata') >= %s
@@ -4560,7 +4566,7 @@ def driver_earnings_summary(conn, uid):
                 for w in week_options
             ],
             "next_payout": {
-                "amount": current["net"],
+                "amount": money(max(balance, Decimal(0))),
                 "status": "processing",
                 "date": (cur_ws + timedelta(days=7)).isoformat(),
             },
@@ -4821,7 +4827,7 @@ def driver_statement_pdf(conn, uid, week_start):
         cur.execute(
             """
             SELECT trip_code, completed_at, pickup_address, drop_address,
-                   (base_fare + distance_time_fare + surge_amount + toll), tip, driver_payout
+                   COALESCE(rider_total, base_fare + distance_time_fare + surge_amount + toll), tip, driver_payout
             FROM trips
             WHERE driver_id = %s AND status = 'completed' AND completed_at >= %s AND completed_at < %s
             ORDER BY completed_at LIMIT 500
@@ -4864,6 +4870,7 @@ def init_db():
         ensure_ride_schema(conn)
         init_driver_schema(conn)
         ensure_audio_schema(conn)
+        ensure_payment_schema(conn)
         log.info("startup: database schema ready")
     except Exception:
         log.exception("startup: database schema setup failed")
@@ -5079,8 +5086,8 @@ def build_driver_overview(conn, uid):
             """
             SELECT t.id, t.trip_code, COALESCE(t.completed_at, t.cancelled_at, t.requested_at),
                    t.pickup_address, t.drop_address, t.distance_km, dv.make_model,
-                   (t.base_fare + t.distance_time_fare + t.surge_amount + t.toll),
-                   t.tip, t.driver_payout, t.status
+                   COALESCE(t.rider_total, t.base_fare + t.distance_time_fare + t.surge_amount + t.toll),
+                   t.tip, t.driver_payout, t.status, t.payment_method
             FROM trips t
             LEFT JOIN driver_vehicles dv ON dv.id = t.vehicle_id
             WHERE t.driver_id = %s AND t.status IN ('completed', 'cancelled')
@@ -5102,6 +5109,7 @@ def build_driver_overview(conn, uid):
                 "tip": money(r[8]),
                 "total": money(r[9]) if r[10] == "completed" else 0.0,
                 "status": r[10],
+                "payment_method": r[11],
             }
             for r in cur.fetchall()
         ]
@@ -5869,7 +5877,7 @@ def cancel_policy(cur, trip):
     cur.execute("SELECT EXTRACT(EPOCH FROM (NOW() - accepted_at)) FROM trips WHERE id = %s", (trip["id"],))
     since = float(cur.fetchone()[0] or 0)
     free_left = max(0, int(RIDER_CANCEL_FREE_SEC - since)) if trip["status"] == "accepted" else 0
-    return {"fee": 0.0 if free_left > 0 else RIDER_CANCEL_FEE, "free_seconds_left": free_left}
+    return {"fee": 0.0, "free_seconds_left": free_left}
 
 
 def trip_details(cur, trip):
@@ -6016,6 +6024,9 @@ def ride_request_status(conn, uid, trip_code):
         else:
             payload = {"ok": True, "status": trip["status"]}
     conn.commit()
+    if payload["status"] == "cancelled":
+        process_refunds()
+        payload["paid_online"] = trip_paid_online(conn, trip_code)
     resp = jsonify(payload)
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -6052,7 +6063,9 @@ def ride_request_cancel(conn, uid, trip_code):
     if had_driver:
         invalidate_driver_overview(had_driver)
         _supply_back_online(had_driver, pos, ride_type)
-    return jsonify({"ok": True, "status": "cancelled", "fee": fee})
+    process_refunds()
+    return jsonify({"ok": True, "status": "cancelled", "fee": fee,
+                    "refunded": trip_paid_online(conn, trip_code)})
 
 
 @app.get("/api/rides/active")
@@ -6138,11 +6151,7 @@ def ride_request_rate(conn, uid, trip_code):
         )
         if tip > 0:
             cur.execute("UPDATE trips SET tip = tip + %s WHERE id = %s", (tip, trip["id"]))
-            cur.execute(
-                "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
-                "VALUES (%s, 'tip', %s, %s) ON CONFLICT DO NOTHING",
-                (trip["driver_id"], tip, trip["id"]),
-            )
+
     conn.commit()
     invalidate_driver_overview(trip["driver_id"])
     return jsonify({"ok": True, "tip": tip})
@@ -6281,7 +6290,7 @@ def driver_active_trip(cur, uid):
                rt.name, ru.username,
                (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = t.rider_id),
                (SELECT COUNT(*) FROM trips x WHERE x.rider_id = t.rider_id AND x.status = 'completed'),
-               ds.lat, ds.lng
+               ds.lat, ds.lng, t.payment_method, t.rider_total
         FROM trips t
         JOIN app_users ru ON ru.id = t.rider_id
         LEFT JOIN ride_types rt ON rt.slug = t.ride_type
@@ -6304,6 +6313,8 @@ def driver_active_trip(cur, uid):
         "rider_rating": float(r[16]) if r[16] is not None else None,
         "rider_trips": int(r[17] or 0),
         "driver_lat": r[18], "driver_lng": r[19],
+        "payment_method": r[20],
+        "collect_cash": money(r[21]) if r[20] == "cash" else 0,
     }
 
 
@@ -6424,17 +6435,17 @@ def driver_trip_complete(conn, uid, trip_code):
             (trip["id"],),
         )
         payout, tip, dist, pickup_addr, drop_addr, rider_total = cur.fetchone()
+        cur.execute("SELECT payment_method FROM trips WHERE id = %s", (trip["id"],))
+        method = cur.fetchone()[0]
+        if method == "online":
+            entry, amount = "trip", payout - tip
+        else:  # driver already holds the cash, so he owes the commission
+            entry, amount = "fee", -((rider_total or 0) - (payout - tip))
         cur.execute(
             "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
-            "VALUES (%s, 'trip', %s, %s) ON CONFLICT DO NOTHING",
-            (uid, payout - tip, trip["id"]),
+            "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            (uid, entry, amount, trip["id"]),
         )
-        if tip > 0:
-            cur.execute(
-                "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
-                "VALUES (%s, 'tip', %s, %s) ON CONFLICT DO NOTHING",
-                (uid, tip, trip["id"]),
-            )
         pos, ride_type = _free_driver(cur, uid)
     conn.commit()
     invalidate_driver_overview(uid)
@@ -6443,6 +6454,8 @@ def driver_trip_complete(conn, uid, trip_code):
         "ok": True,
         "summary": {
             "trip_code": trip_code,
+            "payment_method": method,
+            "collect_cash": money(rider_total) if method == "cash" else 0,
             "fare": money(rider_total if rider_total is not None else payout),
             "payout": money(payout), "tip": money(tip),
             "distance_km": money(dist), "pickup": pickup_addr, "drop": drop_addr,
@@ -6462,6 +6475,7 @@ def driver_trip_cancel(conn, uid, trip_code):
         cancel_trip_rows(cur, trip, "driver")
         pos, ride_type = _free_driver(cur, uid)
     conn.commit()
+    process_refunds()
     invalidate_driver_overview(uid)
     _supply_back_online(uid, pos, ride_type)
     return jsonify({"ok": True, "status": "cancelled"})
@@ -6790,8 +6804,13 @@ t.trip_code, {TRIP_WHEN}, u.username, r.stars, t.pickup_address, t.pickup_lat, t
 t.drop_address, t.drop_lat, t.drop_lng, t.distance_km,
 EXTRACT(EPOCH FROM (t.completed_at - t.started_at)) / 60, t.duration_min,
 CASE WHEN t.status = 'completed' THEN t.driver_payout ELSE 0 END, t.tip, t.status,
-t.base_fare, t.distance_time_fare, t.surge_amount, t.toll, t.service_fee,
-t.cancelled_by, rt.name, r.comment, r.compliments, t.rider_note
+t.base_fare,
+CASE WHEN t.commission_rate IS NULL THEN t.distance_time_fare
+     ELSE t.rider_total - t.surge_amount - t.toll - t.base_fare END,
+t.surge_amount, t.toll,
+CASE WHEN t.commission_rate IS NULL THEN t.service_fee
+     ELSE t.rider_total + t.tip - t.driver_payout END,
+t.cancelled_by, rt.name, r.comment, r.compliments, t.rider_note, t.payment_method, t.rider_total
 """
 TRIP_SORTS = {
     "newest": f"{TRIP_WHEN} DESC",
@@ -6843,6 +6862,7 @@ def trip_json(r):
         "base": money(r[16]), "distance_time": money(r[17]), "surge": money(r[18]),
         "toll": money(r[19]), "service_fee": money(r[20]), "cancelled_by": r[21],
         "ride_name": r[22] or "", "comment": r[23] or "", "compliments": r[24] or [], "note": r[25] or "",
+        "payment_method": r[26], "fare": money(r[27]),
     }
 
 
@@ -7210,8 +7230,453 @@ def trip_audio_purge():
     finally:
         conn.close()
     return jsonify({"ok": True, "deleted_parts": deleted})
+import stripe
+
+stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+PAYMENTS_CRON_TOKEN = os.getenv("PAYMENTS_CRON_TOKEN") or ""
+DRIVER_MAX_DUES = float(os.getenv("DRIVER_MAX_DUES") or "500")
+DUES_MIN_PAYMENT = 50
 
 
+def ensure_payment_schema(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(727402)")
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'cash'")
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+            "AND table_name = 'trips' AND column_name = 'commission_rate'"
+        )
+        if not cur.fetchone():
+            # Old trips keep commission_rate NULL (old formula). New trips default to 25%.
+            cur.execute("ALTER TABLE trips ADD COLUMN commission_rate NUMERIC(5,4)")
+            cur.execute("ALTER TABLE trips ALTER COLUMN commission_rate SET DEFAULT 0.25")
+            cur.execute("DROP VIEW IF EXISTS driver_daily_earnings")
+            cur.execute("ALTER TABLE trips DROP COLUMN driver_payout")
+            cur.execute(
+                """
+                ALTER TABLE trips ADD COLUMN driver_payout NUMERIC(10,2) GENERATED ALWAYS AS (
+                    CASE WHEN commission_rate IS NULL
+                         THEN base_fare + distance_time_fare + surge_amount + toll + tip - service_fee
+                         ELSE ROUND(COALESCE(rider_total, 0) * (1 - commission_rate), 2) + tip
+                    END) STORED
+                """
+            )
+            cur.execute(
+                """
+                CREATE VIEW driver_daily_earnings AS
+                SELECT driver_id,
+                       (completed_at AT TIME ZONE 'Asia/Kolkata')::date AS day,
+                       COUNT(*) AS trips,
+                       SUM(driver_payout) AS earnings,
+                       SUM(tip) AS tips,
+                       SUM(surge_amount) AS surge,
+                       SUM(distance_km) AS distance_km
+                FROM trips
+                WHERE status = 'completed' AND driver_id IS NOT NULL
+                GROUP BY 1, 2
+                """
+            )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trip_payments (
+                id BIGSERIAL PRIMARY KEY,
+                rider_id BIGINT NOT NULL REFERENCES app_users(id),
+                session_id TEXT NOT NULL UNIQUE,
+                payment_intent TEXT,
+                amount NUMERIC(10,2) NOT NULL,
+                booking JSONB NOT NULL,
+                trip_id BIGINT REFERENCES trips(id),
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','booked','refund_due','refunded','expired')),
+                refund_id TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS driver_due_payments (
+                id BIGSERIAL PRIMARY KEY,
+                driver_id BIGINT NOT NULL REFERENCES app_users(id),
+                session_id TEXT NOT NULL UNIQUE,
+                amount NUMERIC(10,2) NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+    conn.commit()
+    log.info("startup: payment schema ready")
+
+
+def return_url(path, query):
+    """Where Stripe sends the browser back. Only our own front ends are allowed."""
+    origin = request.headers.get("Origin")
+    base = origin if origin in ALLOWED_ORIGINS else FRONTEND_URL
+    path = str(path or "/")
+    if not re.fullmatch(r"/[A-Za-z0-9_\-/]*", path) or path.startswith("//"):
+        path = "/"
+    return f"{base}{path}?{query}"
+
+
+def new_checkout(label, amount, success_url, cancel_url, email):
+    return stripe.checkout.Session.create(
+        mode="payment",
+        line_items=[{
+            "price_data": {
+                "currency": "inr",
+                "product_data": {"name": label},
+                "unit_amount": int(round(float(amount) * 100)),  # paise
+            },
+            "quantity": 1,
+        }],
+        customer_email=email or None,
+        success_url=success_url,
+        cancel_url=cancel_url,
+        expires_at=int(time.time()) + 1860,  # Stripe's minimum is 30 minutes
+    )
+
+
+def trip_paid_online(conn, trip_code):
+    with conn.cursor() as cur:
+        cur.execute("SELECT payment_method FROM trips WHERE trip_code = %s", (trip_code,))
+        row = cur.fetchone()
+    return bool(row) and row[0] == "online"
+
+
+def process_refunds():
+    """Refunds every payment whose trip was cancelled. Safe to call repeatedly. Never raises."""
+    conn = None
+    try:
+        conn = db_connect()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT p.id, p.payment_intent FROM trip_payments p
+                LEFT JOIN trips t ON t.id = p.trip_id
+                WHERE p.status = 'refund_due' OR (p.status = 'booked' AND t.status = 'cancelled')
+                LIMIT 20
+                FOR UPDATE OF p SKIP LOCKED
+                """
+            )
+            for pay_id, intent in cur.fetchall():
+                try:
+                    refund = stripe.Refund.create(
+                        payment_intent=intent, idempotency_key=f"trip-refund-{pay_id}"
+                    )
+                    cur.execute(
+                        "UPDATE trip_payments SET status = 'refunded', refund_id = %s, updated_at = NOW() "
+                        "WHERE id = %s",
+                        (refund.id, pay_id),
+                    )
+                except Exception:
+                    log.exception("refund failed for payment %s, will retry", pay_id)
+                    cur.execute(
+                        "UPDATE trip_payments SET status = 'refund_due', updated_at = NOW() WHERE id = %s",
+                        (pay_id,),
+                    )
+        conn.commit()
+    except Exception:
+        log.exception("process_refunds failed")
+        if conn:
+            conn.rollback()
+    finally:
+        if conn:
+            conn.close()
+
+
+def cancel_stale_searches(cur, rider_id=None):
+    cur.execute(
+        "UPDATE trips SET status = 'cancelled', cancelled_by = 'system', cancelled_at = NOW() "
+        "WHERE status = 'requested' AND requested_at < NOW() - make_interval(secs => %s) "
+        "AND (%s::bigint IS NULL OR rider_id = %s)",
+        (float(DISPATCH_TOTAL_SEC), rider_id, rider_id),
+    )
+
+
+# ------------------------- rider: pay first, then book -------------------------
+@app.post("/api/payments/checkout")
+@rider_db
+def payment_checkout(conn, uid):
+    data = body_dict()
+    quote_id = str(data.get("quote_id") or "").strip()
+    ride_id = str(data.get("ride_id") or "").strip()
+    pickup = data.get("pickup") or {}
+    drop = data.get("drop") or {}
+    p = valid_coords(pickup.get("lat"), pickup.get("lng"))
+    d = valid_coords(drop.get("lat"), drop.get("lng"))
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{8,32}", quote_id) or not ride_id or not p or not d:
+        return error("Missing or invalid booking details.")
+    if not stripe.api_key:
+        return error("Online payment is not configured.", 500)
+
+    raw = get_redis().get(f"pricing:quote:{quote_id}")
+    if not raw:
+        return error("This price has expired. Please search again.", 404)
+    quote = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    # The amount always comes from our stored quote, never from the browser.
+    chosen = next((x for x in quote.get("rides", []) if x["id"] == ride_id), None)
+    if not chosen or not chosen.get("available"):
+        return error("No drivers are available for this ride type right now.", 409)
+    route = quote.get("route") or {}
+    if latlng_to_cell(*p) != route.get("pickup_h3") or latlng_to_cell(*d) != route.get("drop_h3"):
+        return error("Locations do not match the quoted price. Please search again.")
+
+    with conn.cursor() as cur:
+        cancel_stale_searches(cur, uid)
+        cur.execute(
+            "SELECT 1 FROM trips WHERE rider_id = %s AND status = ANY(%s)",
+            (uid, list(ACTIVE_TRIP_STATUSES)),
+        )
+        if cur.fetchone():
+            conn.commit()
+            return error("You already have an active ride.", 409)
+
+    path = data.get("return_path")
+    session = new_checkout(
+        "Vistaride trip",
+        chosen["fare"],
+        return_url(path, "pay=success&session_id={CHECKOUT_SESSION_ID}"),
+        return_url(path, "pay=cancelled"),
+        g.session_user.get("email"),
+    )
+    booking = {
+        "quote_id": quote_id,
+        "ride_id": ride_id,
+        "pickup": {"lat": p[0], "lng": p[1], "address": str(pickup.get("address") or "Pickup location")[:300]},
+        "drop": {"lat": d[0], "lng": d[1], "address": str(drop.get("address") or "Dropoff location")[:300]},
+        "route": route,
+        "chosen": chosen,
+    }
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO trip_payments (rider_id, session_id, amount, booking) VALUES (%s, %s, %s, %s)",
+            (uid, session.id, chosen["fare"], Json(booking)),
+        )
+    conn.commit()
+    return jsonify({"ok": True, "url": session.url})
+
+
+def insert_online_trip(cur, uid, booking):
+    pickup, drop = booking["pickup"], booking["drop"]
+    route, chosen = booking["route"], booking["chosen"]
+    b = chosen.get("breakdown") or {}
+    trip_code = "VR" + secrets.token_hex(4).upper()
+    cur.execute(
+        """
+        INSERT INTO trips
+            (trip_code, rider_id, ride_type, quote_id, pickup_address, pickup_lat, pickup_lng,
+             drop_address, drop_lat, drop_lng, distance_km, duration_min, surge_multiplier,
+             rider_total, base_fare, distance_time_fare, surge_amount, toll, service_fee, payment_method)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'online')
+        """,
+        (
+            trip_code, uid, booking["ride_id"], booking["quote_id"],
+            pickup["address"], pickup["lat"], pickup["lng"],
+            drop["address"], drop["lat"], drop["lng"],
+            route.get("distance_km"), route.get("traffic_duration_min"),
+            chosen.get("upfront_multiplier") or 1, chosen.get("fare"),
+            b.get("base", 0),
+            float(b.get("distance", 0)) + float(b.get("time", 0)) + float(b.get("minimum_fare_adjustment", 0)),
+            b.get("surge", 0), b.get("toll", 0), b.get("booking_fee", 0),
+        ),
+    )
+    return lock_trip(cur, trip_code)
+
+
+@app.post("/api/payments/confirm")
+@rider_db
+def payment_confirm(conn, uid):
+    session_id = str(body_dict().get("session_id") or "")[:255]
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, status, booking, trip_id FROM trip_payments "
+            "WHERE session_id = %s AND rider_id = %s FOR UPDATE",
+            (session_id, uid),
+        )
+        row = cur.fetchone()
+        if not row:
+            return error("Payment not found.", 404)
+        pay_id, status, booking, trip_id = row
+
+        if status == "booked":  # page reloaded: do not book twice
+            cur.execute("SELECT trip_code, status FROM trips WHERE id = %s", (trip_id,))
+            trip_code, trip_status = cur.fetchone()
+            conn.commit()
+            return jsonify({"ok": True, "status": trip_status, "trip_code": trip_code})
+        if status in ("refund_due", "refunded"):
+            return jsonify({"ok": True, "status": "refunded"})
+        if status == "expired":
+            return error("This payment session has expired. Please search again.", 409)
+
+        session = stripe.checkout.Session.retrieve(session_id)
+        if session.payment_status != "paid":
+            return error("Payment was not completed, so no ride was booked.", 409)
+
+        cancel_stale_searches(cur, uid)
+        cur.execute(
+            "SELECT 1 FROM trips WHERE rider_id = %s AND status = ANY(%s)",
+            (uid, list(ACTIVE_TRIP_STATUSES)),
+        )
+        if cur.fetchone():
+            cur.execute(
+                "UPDATE trip_payments SET status = 'refund_due', payment_intent = %s, updated_at = NOW() "
+                "WHERE id = %s",
+                (session.payment_intent, pay_id),
+            )
+            conn.commit()
+            process_refunds()
+            return jsonify({"ok": True, "status": "refunded"})
+
+        trip = insert_online_trip(cur, uid, booking)
+        cur.execute(
+            "UPDATE trip_payments SET status = 'booked', trip_id = %s, payment_intent = %s, "
+            "updated_at = NOW() WHERE id = %s",
+            (trip["id"], session.payment_intent, pay_id),
+        )
+        advance_dispatch(cur, trip)
+    conn.commit()
+    try:
+        record_booking_conversion_cell(get_redis(), booking["route"].get("pickup_h3"), booking["ride_id"])
+    except Exception:
+        log.exception("payment_confirm: conversion tracking skipped")
+    return jsonify({"ok": True, "status": "searching", "trip_code": trip["trip_code"]})
+
+
+# ------------------------- driver: pay commission on cash trips -------------------------
+def driver_due(cur, uid):
+    cur.execute("SELECT COALESCE(SUM(amount), 0) FROM wallet_ledger WHERE driver_id = %s", (uid,))
+    return max(0.0, -float(cur.fetchone()[0]))
+
+
+def settle_due_payment(cur, session_id):
+    """Credits the driver once if Stripe says this dues session is paid."""
+    cur.execute(
+        "SELECT id, driver_id, amount FROM driver_due_payments "
+        "WHERE session_id = %s AND status = 'pending' FOR UPDATE",
+        (session_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    session = stripe.checkout.Session.retrieve(session_id)
+    if session.payment_status != "paid":
+        if session.status == "expired":
+            cur.execute("UPDATE driver_due_payments SET status = 'expired' WHERE id = %s", (row[0],))
+        return None
+    cur.execute("UPDATE driver_due_payments SET status = 'paid' WHERE id = %s", (row[0],))
+    cur.execute(
+        "INSERT INTO wallet_ledger (driver_id, entry_type, amount) VALUES (%s, 'adjustment', %s)",
+        (row[1], row[2]),
+    )
+    return row[1]
+
+
+@app.get("/api/driver/dues")
+@driver_only
+def driver_dues(conn, uid):
+    with conn.cursor() as cur:
+        due = driver_due(cur, uid)
+    return jsonify({"ok": True, "due": money(due), "limit": DRIVER_MAX_DUES})
+
+
+@app.post("/api/driver/dues/checkout")
+@driver_only
+def driver_dues_checkout(conn, uid):
+    with conn.cursor() as cur:
+        due = driver_due(cur, uid)
+    if due < DUES_MIN_PAYMENT:
+        return error(f"Online payment is available once you owe ₹{DUES_MIN_PAYMENT} or more.", 409)
+    path = body_dict().get("return_path")
+    session = new_checkout(
+        "Vistaride commission dues",
+        due,
+        return_url(path, "dues_session={CHECKOUT_SESSION_ID}"),
+        return_url(path, "dues=cancelled"),
+        g.session_user.get("email"),
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO driver_due_payments (driver_id, session_id, amount) VALUES (%s, %s, %s)",
+            (uid, session.id, round(due, 2)),
+        )
+    conn.commit()
+    return jsonify({"ok": True, "url": session.url})
+
+
+@app.post("/api/driver/dues/confirm")
+@driver_only
+def driver_dues_confirm(conn, uid):
+    session_id = str(body_dict().get("session_id") or "")[:255]
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM driver_due_payments WHERE session_id = %s AND driver_id = %s", (session_id, uid)
+        )
+        if not cur.fetchone():
+            return error("Payment not found.", 404)
+        settle_due_payment(cur, session_id)
+        due = driver_due(cur, uid)
+    conn.commit()
+    invalidate_driver_overview(uid)
+    return jsonify({"ok": True, "due": money(due)})
+
+
+# ------------------------- cron safety net: run every 5 minutes -------------------------
+@app.post("/api/payments/reconcile")
+def payments_reconcile():
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not PAYMENTS_CRON_TOKEN or not hmac.compare_digest(supplied.encode(), PAYMENTS_CRON_TOKEN.encode()):
+        return error("Not allowed.", 403)
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cancel_stale_searches(cur)
+            conn.commit()
+            # Paid but never booked (tab closed): refund. Unpaid and old: close the session.
+            cur.execute(
+                "SELECT id, session_id FROM trip_payments "
+                "WHERE status = 'pending' AND created_at < NOW() - INTERVAL '10 minutes' LIMIT 50"
+            )
+            for pay_id, session_id in cur.fetchall():
+                try:
+                    cur.execute(
+                        "SELECT 1 FROM trip_payments WHERE id = %s AND status = 'pending' "
+                        "FOR UPDATE SKIP LOCKED", (pay_id,)
+                    )
+                    if not cur.fetchone():
+                        continue
+                    session = stripe.checkout.Session.retrieve(session_id)
+                    if session.payment_status == "paid":
+                        new_status = "refund_due"
+                    else:
+                        if session.status == "open":
+                            stripe.checkout.Session.expire(session_id)
+                        new_status = "expired"
+                    cur.execute(
+                        "UPDATE trip_payments SET status = %s, payment_intent = %s, updated_at = NOW() "
+                        "WHERE id = %s",
+                        (new_status, session.payment_intent, pay_id),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    log.exception("reconcile: payment %s failed", pay_id)
+            # Drivers who paid their dues but closed the tab
+            cur.execute("SELECT session_id FROM driver_due_payments WHERE status = 'pending' LIMIT 50")
+            for (session_id,) in cur.fetchall():
+                try:
+                    driver_id = settle_due_payment(cur, session_id)
+                    conn.commit()
+                    if driver_id:
+                        invalidate_driver_overview(driver_id)
+                except Exception:
+                    conn.rollback()
+                    log.exception("reconcile: dues session failed")
+    finally:
+        conn.close()
+    process_refunds()
+    return jsonify({"ok": True})
 init_db()
 
 if __name__ == "__main__":

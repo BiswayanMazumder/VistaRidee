@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import Driverpageheader from './driverpageheader'
 import './driver_page.css'
 import { apiRequest } from '../../Components/StateTransfer'
+import DriverDues from './DriverDues'
 
 const call = (path, options) => apiRequest(path, options)
 
@@ -23,7 +24,7 @@ const pdfFromResponse = (res) => {
 }
 
 const NAV = [
-  { key: 'overview', label: 'Overview', icon: 'home', path: '/driver/overview' },
+  { key: 'overview', label: 'Overview', icon: 'home', path: '/go/home' },
   { key: 'earnings', label: 'Earnings & Statements', icon: 'receipt', path: '/driver/earnings' },
   { key: 'trips', label: 'Trips & Activity', icon: 'user', path: '/driver/trips' },
   { key: 'vehicles', label: 'Vehicles & Documents', icon: 'car', path: '/driver/vehicles' },
@@ -414,12 +415,12 @@ const EarningAndStatement = () => {
                     <div className="es-row"><span>Promotions &amp; Incentives</span><span>{inr(sel.promos)}</span></div>
                     <div className="es-row"><span>Tolls &amp; Surcharges</span><span>{inr(sel.tolls)}</span></div>
                     <div className="es-row es-gross"><span>Gross Earnings</span><span>{inr(sel.gross)}</span></div>
-                    <div className="es-row"><span>Platform Fees &amp; Deductions</span><span>{inr(sel.fees)}</span></div>
+                    <div className="es-row"><span>Vistaride commission</span><span>- {inr(sel.fees)}</span></div>
                     <div className="es-row es-net"><span>Net Earnings</span><span>{inr(sel.net)}</span></div>
                     <p className="es-card-note" style={{ marginTop: 10, marginBottom: 0 }}>
                       {method
-                        ? `Payout scheduled for ${fullDate(sel.payout_date)} to ${method.label}`
-                        : 'Add a bank account to receive your payout.'}
+                        ? `Cash fares are already with you. Your wallet balance goes to ${method.label}.`
+                        : 'Add a bank account to receive your online earnings.'}
                     </p>
                   </>
                 ) : (
@@ -551,6 +552,8 @@ const EarningAndStatement = () => {
             </div>
 
             <div className="es-col">
+              <DriverDues refreshKey={reloadKey} onPaid={() => setReloadKey((k) => k + 1)} />
+
               <section className="es-card">
                 <h2 className="es-card-title">Instant Pay</h2>
                 <div className="es-row" style={{ marginTop: 6 }}>
@@ -574,7 +577,7 @@ const EarningAndStatement = () => {
                   <button
                     type="button"
                     className="es-btn-dark es-btn-block"
-                    onClick={() => navigate('/driver/overview')}
+                    onClick={() => navigate('/go/home')}
                   >
                     Add Bank Account
                   </button>
@@ -611,7 +614,7 @@ const EarningAndStatement = () => {
                   ) : (
                     <>
                       <p className="es-small" style={{ margin: '10px 0' }}>No bank account added yet.</p>
-                      <button type="button" className="es-link" onClick={() => navigate('/driver/overview')}>
+                      <button type="button" className="es-link" onClick={() => navigate('/go/home')}>
                         <strong>Add bank account</strong>
                       </button>
                     </>
