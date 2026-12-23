@@ -271,7 +271,7 @@ const TripLivePage = () => {
         await navigator.clipboard.writeText(text)
         setNotice('Trip details copied. Paste them to a friend.')
       }
-    } catch (e) {}
+    } catch (e) { }
   }
 
   const sendMessage = () => {
@@ -426,7 +426,11 @@ const TripLivePage = () => {
                         <div className="vt-stop-addr">{trip.drop.address}</div>
                       </div>
                     </div>
-                    <div className="vt-pay">💳 ₹{trip.fare.toFixed(2)} • Cash payment selected</div>
+                    <div className="vt-pay">
+                      {trip.payment_method === 'online'
+                        ? `💳 ₹${trip.fare.toFixed(2)} • Paid online`
+                        : `💵 ₹${trip.fare.toFixed(2)} • Pay cash to driver`}
+                    </div>
                   </div>
                 )}
               </div>

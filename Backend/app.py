@@ -5924,7 +5924,8 @@ def trip_details(cur, trip):
         SELECT pickup_address, pickup_lat, pickup_lng, drop_address, drop_lat, drop_lng,
                distance_km, duration_min, rider_total, tip, started_at, completed_at,
                base_fare, distance_time_fare, surge_amount, toll, service_fee, cancellation_fee,
-               EXISTS (SELECT 1 FROM trip_ratings r WHERE r.trip_id = trips.id AND r.rater_id = trips.rider_id)
+                EXISTS (SELECT 1 FROM trip_ratings r WHERE r.trip_id = trips.id AND r.rater_id = trips.rider_id),
+               payment_method
         FROM trips WHERE id = %s
         """,
         (trip["id"],),
@@ -5948,6 +5949,7 @@ def trip_details(cur, trip):
         },
         "cancellation_fee": money(r[17]),
         "rated": bool(r[18]),
+        "payment_method": r[19],
     }
 
 
