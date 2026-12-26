@@ -10,13 +10,14 @@ import TripCompletePage from './BookingPage/TripCompletePage';
 import EarningAndStatement from './Driver_Page/ApprovedDriverPage/EarningAndStatement';
 import TripsandActivity from './Driver_Page/ApprovedDriverPage/TripsandActivity';
 import TripRecorder from './reusable_Components/TripRecorder';
+import PreLoginLandingPage_Festive from './LandingPage_PreLogin/PreLoginLandingPage_Festive';
 
 function App() {
   return (
     <>
       <TripRecorder />
       <Routes>
-        <Route path="/" element={<PreloginLandingPage />} />
+        <Route path="/" element={<PreLoginLandingPage_Festive />} />
         <Route path="auth/signup" element={<SignupUser />} />
         <Route path="auth/login" element={<LoginUser />} />
         <Route path="go/home" element={<BookingPage />} />
