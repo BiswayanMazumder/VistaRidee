@@ -366,6 +366,9 @@ def init_driver_schema(conn):
         conn.rollback()
         raise
 
+
+
+
 @app.before_request
 def log_request():
     g.started = time.time()
@@ -388,6 +391,7 @@ def log_request():
 
 @app.after_request
 def log_response(response):
+
     elapsed = (time.time() - getattr(g, "started", time.time())) * 1000
     log.debug(
         "response: %s %s -> %s in %.0fms",
@@ -4874,6 +4878,7 @@ def init_db():
         init_driver_schema(conn)
         ensure_audio_schema(conn)
         ensure_payment_schema(conn)
+        ensure_chat_schema(conn)
         log.info("startup: database schema ready")
     except Exception:
         log.exception("startup: database schema setup failed")
@@ -7892,6 +7897,318 @@ def payments_reconcile():
         conn.close()
     process_refunds()
     return jsonify({"ok": True})
+# ===========================================================================
+# IN-APP TRIP CHAT (WebSocket + end-to-end encryption)
+# The server only ever stores public keys and ciphertext.
+# ===========================================================================
+from flask_sock import Sock
+from simple_websocket import ConnectionClosed
+
+app.config["SOCK_SERVER_OPTIONS"] = {
+    "ping_interval": 25,
+    "max_message_size": 8192,
+    "cors_allowed_origins": ALLOWED_ORIGINS,
+}
+sock = Sock(app)
+
+CHAT_STATUSES = ("accepted", "arrived", "in_progress")
+CHAT_TICKET_TTL = 30
+CHAT_ID_RE = re.compile(r"^[A-Za-z0-9\-]{8,40}$")
+CHAT_B64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_chat_rooms = {}  # trip_id -> set of ChatClient (per process)
+_chat_lock = threading.Lock()
+
+
+def ensure_chat_schema(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(727403)")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trip_chat_keys (
+                trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK (role IN ('rider','driver')),
+                public_key TEXT NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (trip_id, role)
+            );
+            CREATE TABLE IF NOT EXISTS trip_chat_messages (
+                id BIGSERIAL PRIMARY KEY,
+                trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                role TEXT NOT NULL CHECK (role IN ('rider','driver')),
+                client_id TEXT NOT NULL,
+                sender_key TEXT NOT NULL,
+                recipient_key TEXT NOT NULL,
+                iv TEXT NOT NULL,
+                ciphertext TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                read_at TIMESTAMPTZ,
+                UNIQUE (trip_id, role, client_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_trip ON trip_chat_messages (trip_id, id);
+            """
+        )
+    conn.commit()
+
+
+class ChatClient:
+    def __init__(self, ws, role):
+        self.ws, self.role = ws, role
+        self.lock = threading.Lock()
+        self.sent_at = []
+
+    def send(self, payload):
+        try:
+            with self.lock:
+                self.ws.send(json.dumps(payload))
+        except Exception:
+            log.debug("chat: send to closed socket skipped")
+
+
+def chat_broadcast(trip_id, payload, only_role=None):
+    with _chat_lock:
+        clients = list(_chat_rooms.get(trip_id, ()))
+    for c in clients:
+        if only_role is None or c.role == only_role:
+            c.send(payload)
+
+
+def chat_online(trip_id, role):
+    with _chat_lock:
+        return any(c.role == role for c in _chat_rooms.get(trip_id, ()))
+
+
+def chat_other(role):
+    return "driver" if role == "rider" else "rider"
+
+
+def chat_valid_b64(value, size=None, max_chars=6000):
+    if not isinstance(value, str) or len(value) > max_chars or not CHAT_B64_RE.match(value):
+        return False
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except ValueError:
+        return False
+    return size is None or len(raw) == size
+
+
+def chat_message_json(r):
+    return {
+        "id": r[0], "role": r[1], "client_id": r[2], "sender_key": r[3],
+        "recipient_key": r[4], "iv": r[5], "ct": r[6],
+        "created_at": r[7].isoformat(), "read": r[8] is not None,
+    }
+
+
+CHAT_COLS = "id, role, client_id, sender_key, recipient_key, iv, ciphertext, created_at, read_at"
+
+
+def chat_snapshot(cur, trip_id, role):
+    cur.execute(
+        f"SELECT {CHAT_COLS} FROM trip_chat_messages WHERE trip_id = %s ORDER BY id DESC LIMIT 200",
+        (trip_id,),
+    )
+    messages = [chat_message_json(r) for r in reversed(cur.fetchall())]
+    cur.execute(
+        "SELECT public_key FROM trip_chat_keys WHERE trip_id = %s AND role = %s",
+        (trip_id, chat_other(role)),
+    )
+    row = cur.fetchone()
+    return {
+        "messages": messages,
+        "peer_key": row[0] if row else None,
+        "peer_online": chat_online(trip_id, chat_other(role)),
+    }
+
+
+def chat_with_db(fn):
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            result = fn(cur)
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+@app.post("/api/chat/<trip_code>/join")
+@session_required
+def chat_join(trip_code):
+    """Registers this device's public key and returns history plus a one-time socket ticket."""
+    public_key = body_dict().get("public_key")
+    # uncompressed P-256 point: 65 bytes
+    if not chat_valid_b64(public_key, size=65, max_chars=100):
+        return error("Invalid public key.")
+    uid = int(g.session_user["user_id"])
+
+    def work(cur):
+        cur.execute("SELECT id, rider_id, driver_id, status FROM trips WHERE trip_code = %s", (trip_code,))
+        trip = cur.fetchone()
+        if not trip or uid not in (trip[1], trip[2]):
+            return None
+        trip_id, rider_id, _, status = trip
+        if status not in CHAT_STATUSES:
+            return "closed"
+        role = "rider" if uid == rider_id else "driver"
+        cur.execute(
+            """
+            INSERT INTO trip_chat_keys (trip_id, role, public_key) VALUES (%s, %s, %s)
+            ON CONFLICT (trip_id, role) DO UPDATE SET public_key = EXCLUDED.public_key, updated_at = NOW()
+            """,
+            (trip_id, role, public_key),
+        )
+        return trip_id, role, chat_snapshot(cur, trip_id, role)
+
+    try:
+        result = chat_with_db(work)
+        if result is None:
+            return error("Ride not found.", 404)
+        if result == "closed":
+            return error("Chat is closed for this ride.", 409)
+        trip_id, role, snapshot = result
+        ticket = secrets.token_urlsafe(24)
+        get_redis().set(
+            f"chat:ticket:{ticket}",
+            json.dumps({"trip_id": trip_id, "role": role}),
+            ex=CHAT_TICKET_TTL,
+        )
+    except ConfigError as e:
+        return error(str(e), 500)
+    except Exception:
+        log.exception("chat_join failed")
+        return error("Could not open the chat.", 500)
+
+    chat_broadcast(trip_id, {"type": "key", "public_key": public_key}, only_role=chat_other(role))
+    base = (os.getenv("PUBLIC_API_URL") or request.host_url).rstrip("/")
+    if request.headers.get("X-Forwarded-Proto") == "https":
+        base = re.sub(r"^http:", "https:", base)
+    ws_url = re.sub(r"^http", "ws", base) + "/ws/chat"
+    log.warning("chat: join ok, ws_url=%s", ws_url)
+    resp = jsonify({"ok": True, "ticket": ticket, "ws_url": ws_url, **snapshot})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def chat_save(trip_id, client, data):
+    client_id = str(data.get("client_id") or "")
+    if not (CHAT_ID_RE.match(client_id) and chat_valid_b64(data.get("iv"), size=12)
+            and chat_valid_b64(data.get("ct"))):
+        return client.send({"type": "error", "code": "invalid", "client_id": client_id})
+
+    now = time.monotonic()
+    client.sent_at = [t for t in client.sent_at if now - t < 10]
+    if len(client.sent_at) >= 15:
+        return client.send({"type": "error", "code": "slow_down", "client_id": client_id})
+    client.sent_at.append(now)
+
+    def work(cur):
+        cur.execute("SELECT status FROM trips WHERE id = %s", (trip_id,))
+        if cur.fetchone()[0] not in CHAT_STATUSES:
+            return "closed"
+        cur.execute("SELECT role, public_key FROM trip_chat_keys WHERE trip_id = %s", (trip_id,))
+        keys = dict(cur.fetchall())
+        if (data.get("sender_key") != keys.get(client.role)
+                or data.get("recipient_key") != keys.get(chat_other(client.role))):
+            return "stale_key"
+        cur.execute(
+            f"""
+            INSERT INTO trip_chat_messages
+                (trip_id, role, client_id, sender_key, recipient_key, iv, ciphertext)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (trip_id, role, client_id) DO UPDATE SET client_id = EXCLUDED.client_id
+            RETURNING {CHAT_COLS}
+            """,
+            (trip_id, client.role, client_id, data["sender_key"], data["recipient_key"],
+             data["iv"], data["ct"]),
+        )
+        return chat_message_json(cur.fetchone())
+
+    result = chat_with_db(work)
+    if isinstance(result, str):
+        return client.send({"type": "error", "code": result, "client_id": client_id})
+    chat_broadcast(trip_id, {"type": "msg", "message": result})
+
+
+def chat_mark_read(trip_id, role, up_to):
+    if not isinstance(up_to, int) or up_to <= 0:
+        return
+
+    def work(cur):
+        cur.execute(
+            "UPDATE trip_chat_messages SET read_at = NOW() "
+            "WHERE trip_id = %s AND role = %s AND id <= %s AND read_at IS NULL",
+            (trip_id, chat_other(role), up_to),
+        )
+        return cur.rowcount
+
+    if chat_with_db(work):
+        chat_broadcast(trip_id, {"type": "read", "up_to": up_to}, only_role=chat_other(role))
+
+
+@sock.route("/ws/chat")
+def chat_socket(ws):
+    origin = request.headers.get("Origin")
+    log.warning("chat: socket opened, origin=%s", origin)
+    if origin not in ALLOWED_ORIGINS:
+        log.warning("chat: origin rejected")
+        return ws.close(1008, "origin not allowed")
+
+    # The ticket travels in the first message so it never appears in URLs or logs.
+    try:
+        hello = json.loads(ws.receive(timeout=5) or "{}")
+        key = f"chat:ticket:{hello.get('ticket')}"
+        r = get_redis()
+        raw = r.get(key)
+        if not raw or r.delete(key) != 1:  # single use
+            log.warning("chat: bad ticket, found=%s hello=%s", bool(raw), list(hello))
+            return ws.close(1008, "bad ticket")
+        info = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except ConnectionClosed:
+        return
+    except Exception:
+        log.exception("chat: auth failed")
+        return ws.close(1011, "auth failed")
+
+    trip_id, role = info["trip_id"], info["role"]
+    peer = chat_other(role)
+    client = ChatClient(ws, role)
+    with _chat_lock:
+        _chat_rooms.setdefault(trip_id, set()).add(client)
+    client.send({"type": "ready"})
+    chat_broadcast(trip_id, {"type": "presence", "online": True}, only_role=peer)
+
+    try:
+        while True:
+            try:
+                data = json.loads(ws.receive())
+                kind = data.get("type")
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if kind == "msg":
+                chat_save(trip_id, client, data)
+            elif kind == "read":
+                chat_mark_read(trip_id, role, data.get("up_to"))
+            elif kind == "typing":
+                chat_broadcast(trip_id, {"type": "typing"}, only_role=peer)
+            elif kind == "sync":  # catches anything missed, e.g. with several workers
+                snap = chat_with_db(lambda cur: chat_snapshot(cur, trip_id, role))
+                snap.pop("peer_online")
+                client.send({"type": "history", **snap})
+    except ConnectionClosed as e:
+        log.warning("chat: closed, role=%s reason=%s", role, e)
+    except Exception:
+        log.exception("chat: socket error")
+    finally:
+        with _chat_lock:
+            room = _chat_rooms.get(trip_id, set())
+            room.discard(client)
+            if not room:
+                _chat_rooms.pop(trip_id, None)
+        if not chat_online(trip_id, role):
+            chat_broadcast(trip_id, {"type": "presence", "online": False}, only_role=peer)
 init_db()
 
 if __name__ == "__main__":

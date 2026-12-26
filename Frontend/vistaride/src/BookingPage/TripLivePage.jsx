@@ -4,6 +4,7 @@ import './TripPages.css'
 import BookingPageHeader from './BookingPageHeader'
 import { apiGet, apiPost } from '../Components/StateTransfer'
 import { loadMaps } from './BookingPage'
+import TripChat from '../reusable_Components/TripChat'
 
 const BOOKING_PATH = '/go/home'
 const POLL_MS = 3000
@@ -22,7 +23,7 @@ const TripLivePage = () => {
   const [showCancel, setShowCancel] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [showSafety, setShowSafety] = useState(false)
-  const [msg, setMsg] = useState('')
+
   const [mapReady, setMapReady] = useState(false)
 
   const mapDivRef = useRef(null)
@@ -360,11 +361,7 @@ const TripLivePage = () => {
     } catch (e) { }
   }
 
-  const sendMessage = () => {
-    if (!driver || !driver.phone || !msg.trim()) return
-    window.location.href = 'sms:' + driver.phone + '?body=' + encodeURIComponent(msg.trim())
-    setMsg('')
-  }
+
 
   const cancelInfo = data && data.cancel
   const searching = status === 'searching'
@@ -490,16 +487,12 @@ const TripLivePage = () => {
                       <span>{driver.vehicle}</span>
                     </div>
                   </div>
-                  <div className="vl-contact">
-                    <input
-                      placeholder={'Message ' + driver.name.split(' ')[0]}
-                      value={msg}
-                      onChange={(e) => setMsg(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
-                    />
-                    {msg.trim() && <button onClick={sendMessage}>Send</button>}
-                    {driver.phone && <a href={'tel:' + driver.phone}>Call</a>}
-                  </div>
+                  <TripChat key={code} tripCode={code} role="rider" peerName={driver.name} phone={driver.phone} />
+                  {driver.phone && (
+                    <div className="vl-contact">
+                      <a href={'tel:' + driver.phone}>Call</a>
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { apiRequest } from '../../Components/StateTransfer'
+import TripChat from '../../reusable_Components/TripChat'
+import CashBadge from '../../reusable_Components/CashBadge'
 
 const api = async (path, options) => {
   const res = await apiRequest(path, options)
@@ -361,6 +363,8 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
       <TripMap driver={driver} pickup={trip.pickup} drop={trip.drop} route={route} fit={fit}
         fitKey={`${trip.trip_code}:${stage}:${driver ? 1 : 0}`} />
 
+      <CashBadge key={trip.trip_code} trip={trip} waitingLive={liveFee} />
+
       <section className="dtf-panel">
         <div className="dtf-banner">{banner}</div>
 
@@ -368,17 +372,7 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
           <h2 className="dtf-headline">{headline}</h2>
           {eta && stage !== 'arrived' && <p className="dtf-eta">Arriving at {eta}</p>}
 
-          {stage === 'in_progress' && trip.collect_cash > 0 && (
-            <div className="dtf-cash">
-              <span>
-                Collect cash at drop-off
-                {trip.payment_method === 'online'
-                  ? ' (waiting charge only)'
-                  : waiting && waiting.fee > 0 ? ` (includes ${money(waiting.fee)} waiting)` : ''}
-              </span>
-              <strong>{money(trip.collect_cash)}</strong>
-            </div>
-          )}
+
 
           {stage === 'arrived' && waiting && (
             <div className="dtf-cash" role="timer">
@@ -404,6 +398,8 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
               <span>{trip.ride_name || 'Ride'}{trip.surge > 0 ? `, ${money(trip.surge)} surge` : ''}</span>
             </div>
           </div>
+
+          <TripChat key={trip.trip_code} tripCode={trip.trip_code} role="driver" peerName={trip.rider_name} />
 
           <ul className="dtf-stops dtf-route">
             <li className={toDrop ? 'done' : 'now'}>

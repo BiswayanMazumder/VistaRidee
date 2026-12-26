@@ -948,7 +948,7 @@ const Driver_overviewpage = () => {
           )}
         </main>
       </div>
-      {data && data.driver.can_go_online && <DriverPaymentBanner />}
+      {/* {data && data.driver.can_go_online && <DriverPaymentBanner />} */}
       {data && data.driver.can_go_online && (
         <DriverTripFlow
           online={data.driver.status !== 'offline'}
