@@ -1,0 +1,37 @@
+.vr-searching > :not(.fd):not(.vr-handle) { display: none !important; }
+
+.fd { flex: 1; min-height: 0; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+.fd button { font-family: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
+.fd button:focus-visible { outline: 2px solid #276ef1; outline-offset: 2px; }
+
+.fd-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.fd-head h2 { margin: 0; font-size: 22px; }
+.fd-time { font-variant-numeric: tabular-nums; color: #5e5e5e; }
+
+.fd-bar { height: 4px; flex-shrink: 0; overflow: hidden; border-radius: 2px; background: #eee; }
+.fd-bar span { display: block; width: 40%; height: 100%; background: #276ef1; animation: fd-slide 1.4s ease-in-out infinite; }
+
+.fd-radar { position: relative; width: 200px; height: 200px; flex-shrink: 0; margin: 4px auto; display: grid; place-items: center; }
+.fd-radar i { position: absolute; inset: 0; border-radius: 50%; border: 2px solid #276ef1; background: rgba(39, 110, 241, 0.08); animation: fd-pulse 2.4s ease-out infinite; }
+.fd-radar i:nth-child(2) { animation-delay: 0.8s; }
+.fd-radar i:nth-child(3) { animation-delay: 1.6s; }
+.fd-car { position: relative; width: 96px; height: 96px; border-radius: 50%; background: #fff; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15); display: grid; place-items: center; font-size: 40px; }
+.fd-car img { width: 76px; }
+
+.fd-nearby { margin: 0; text-align: center; color: #5e5e5e; }
+
+.fd-toggle { display: flex; justify-content: space-between; padding: 14px 16px; border: 1px solid #e4e4e4; border-radius: 12px; background: #fff; color: #000; }
+.fd-details { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0; padding: 0 16px; font-size: 14px; }
+.fd-details dt { color: #5e5e5e; }
+.fd-details dd { margin: 0; }
+
+.fd-cancel { margin-top: auto; flex-shrink: 0; height: 50px; border: none; border-radius: 10px; background: #f3f3f3; color: #b00020; }
+.fd-cancel:disabled { opacity: 0.5; cursor: not-allowed; }
+.fd-confirm { margin-top: auto; display: flex; flex-direction: column; gap: 10px; }
+.fd-confirm div { display: flex; gap: 10px; }
+.fd-confirm button { flex: 1; height: 48px; border: none; border-radius: 10px; background: #f3f3f3; color: #000; }
+.fd-confirm .fd-danger { background: #b00020; color: #fff; }
+
+@keyframes fd-pulse { from { transform: scale(0.45); opacity: 1; } to { transform: scale(1); opacity: 0; } }
+@keyframes fd-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@media (prefers-reduced-motion: reduce) { .fd-bar span, .fd-radar i { animation: none; } }

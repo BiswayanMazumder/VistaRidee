@@ -4,6 +4,8 @@ import BookingPageHeader from './BookingPageHeader'
 import { API_BASE_URL, apiGet, apiPost, apiRequest, getSession } from '../Components/StateTransfer'
 import { useNavigate } from 'react-router-dom'
 import Driver_OBD_Page from '../Driver_Page/Driver_OBD_Page'
+import PaymentSelect from '../reusable_Components/PaymentSelect'
+import FindingDriver from '../reusable_Components/FindingDriver'
 
 const API_KEY = process.env.REACT_APP_GOOGLE_MAPS_API_KEY
 
@@ -409,6 +411,7 @@ const BookingPage = () => {
   const confirmedRef = useRef(false)
   const pathRef = useRef(null)
   const [paying, setPaying] = useState(false)
+  const [showAll, setShowAll] = useState(false)
   const selectedIdRef = useRef(null)
   const requestedRef = useRef(false)
 
@@ -741,6 +744,7 @@ const BookingPage = () => {
     if (!selected || !selected.available || !route || requestedRef.current) return
     setNoCars(false)
     setRequestError('')
+    setPayNote('')
     requestedRef.current = true
     setRequested(true)
     try {
@@ -1058,7 +1062,43 @@ const BookingPage = () => {
     drawRoute(pathRef.current, pickup, drop)
   }, [mapReady, route]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (!requested || !mapReady || !pickup) return undefined
+    const g = window.google.maps
+    const spot = { lat: pickup.lat, lng: pickup.lng }
+    let circle = null
+    let interval = null
+
+    const start = setTimeout(() => {
+      mapRef.current.panTo(spot)
+      mapRef.current.setZoom(15)
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+      circle = new g.Circle({ map: mapRef.current, center: spot, strokeColor: '#276ef1', strokeWeight: 2, fillColor: '#276ef1', clickable: false })
+      let step = 0
+      interval = setInterval(() => {
+        step = (step + 1) % 50
+        const p = step / 50
+        circle.setRadius(60 + p * 540)
+        circle.setOptions({ fillOpacity: 0.18 * (1 - p), strokeOpacity: 0.7 * (1 - p) })
+      }, 50)
+    }, 200)
+
+    return () => {
+      clearTimeout(start)
+      clearInterval(interval)
+      if (circle) circle.setMap(null)
+      // zoom back out to the whole route
+      if (pathRef.current && polylineRef.current) {
+        const bounds = new g.LatLngBounds()
+        pathRef.current.forEach((p) => bounds.extend(p))
+        mapRef.current.fitBounds(bounds, 50)
+      }
+    }
+  }, [requested, mapReady, pickup])
+
   const selected = rides.find((r) => r.id === selectedId)
+  const visibleRides = showAll ? rides : rides.filter((r) => r.available)
+  const hiddenCount = rides.filter((r) => !r.available).length
 
   if (profile === null) {
     return (
@@ -1141,7 +1181,7 @@ const BookingPage = () => {
 
   return profile === 'rider' ? (
     <>
-      <div>
+      <div className="vr-page">
         <BookingPageHeader />
         {!hasRides && (payNote || requested) && (
           <div className="vr-paynote" role="status">
@@ -1189,10 +1229,26 @@ const BookingPage = () => {
           </div>
 
           {hasRides && (
-            <div className="vr-rides">
+            <div className={'vr-rides' + (requested ? ' vr-searching' : '')}>
               <div className="vr-handle" />
+              {requested && (
+                <FindingDriver
+                  ride={selected}
+                  pickup={pickup}
+                  drop={drop}
+                  payMethod={payMethod}
+                  paying={paying}
+                  tripCode={tripCode}
+                  onCancel={handleCancel}
+                />
+              )}
               <h1 className="vr-rides-title">Choose a ride</h1>
-              <Chips />
+              {route && (
+                <p className="vr-rides-sub">
+                  {route.durationMin} min trip, {route.distanceKm} km
+                  {route.surge > 1 && <span className="vr-surge"> (fares are higher due to demand)</span>}
+                </p>
+              )}
               {noCars && (
                 <div className="vr-nocars" role="alert">
                   No cars available right now.
@@ -1204,8 +1260,11 @@ const BookingPage = () => {
               )}
               {payNote && <div className="vr-nocars" role="alert">{payNote}</div>}
               <div className="vr-rides-list">
-                {rides.map((ride, i) => {
-                  const showSection = ride.section && (i === 0 || rides[i - 1].section !== ride.section)
+                {visibleRides.length === 0 && (
+                  <p className="vr-empty">No drivers nearby right now. We’re still checking.</p>
+                )}
+                {visibleRides.map((ride, i) => {
+                  const showSection = ride.section && (i === 0 || visibleRides[i - 1].section !== ride.section)
                   return (
                     <React.Fragment key={ride.id}>
                       {showSection && <h3 className="vr-section">{ride.section}</h3>}
@@ -1251,6 +1310,11 @@ const BookingPage = () => {
                     </React.Fragment>
                   )
                 })}
+                {hiddenCount > 0 && (
+                  <button type="button" className="vr-more" onClick={() => setShowAll((v) => !v)}>
+                    {showAll ? 'Hide unavailable rides' : `Show unavailable rides (${hiddenCount})`}
+                  </button>
+                )}
               </div>
                             {matched && (
                 <div className="vr-matched">
@@ -1263,19 +1327,7 @@ const BookingPage = () => {
                 </div>
               )}
               <div className="vr-requestbar">
-                <div className="vr-pay">
-                  <span className="vr-pay-icon">{payMethod === 'cash' ? '💵' : '💳'}</span>
-                  <select
-                    className="vr-pay-select"
-                    aria-label="Payment method"
-                    value={payMethod}
-                    disabled={requested}
-                    onChange={(e) => setPayMethod(e.target.value)}
-                  >
-                    <option value="cash">Cash</option>
-                    <option value="online">Pay online</option>
-                  </select>
-                </div>
+                <PaymentSelect value={payMethod} onChange={setPayMethod} disabled={requested} />
                 <button
                   className="vr-request"
                   disabled={!selected || !selected.available || requested}

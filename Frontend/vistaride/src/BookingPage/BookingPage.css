@@ -1040,3 +1040,135 @@
 .vr-pay-select { flex: 1; border: 0; background: transparent; font: inherit; cursor: pointer; }
 .vr-paynote { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; background: #f3f3f3; color: #000; }
 .vr-paynote button { border: 1px solid #000; background: #fff; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+/* ---------- Mobile header ---------- */
+@media (max-width: 768px) {
+    .BookingPageHeaderdesign {
+        display: flex;
+        flex-wrap: wrap;
+        height: auto;
+        flex-shrink: 0;
+        padding: 0 16px;
+        border-bottom-width: 1px;
+        z-index: 30; /* keeps the profile menu above the map and ride sheet */
+    }
+
+    /* lets the logo and tabs be placed separately */
+    .vistalogoandbtns { display: contents; }
+
+    .vistalogo {
+        order: 1;
+        font-size: 24px;
+        line-height: 56px;
+    }
+
+    .vistaheaderright {
+        order: 2;
+        height: 56px;
+        gap: 10px;
+    }
+
+    .vistanav {
+        order: 3;
+        width: 100%;
+        height: 44px;
+    }
+
+    .vistanavbtn {
+        flex: 1;
+        justify-content: center;
+        gap: 6px;
+        padding: 0 4px;
+        margin-bottom: -1px;
+        font-size: 14px;
+        border-bottom-width: 3px;
+    }
+
+    /* icon-only Activity button */
+    .vistaactivitybtn {
+        width: 40px;
+        height: 40px;
+        padding: 0;
+        justify-content: center;
+    }
+    .vistaactivitybtn span { display: none; }
+
+    .vistaavatar { width: 40px; height: 40px; }
+    .vistaavatarletter { font-size: 18px; }
+    .vistamenu { top: 50px; }
+
+    /* header + content together fill exactly one screen */
+    .vr-page {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        height: 100dvh;
+        overflow: hidden;
+    }
+
+    .vr-page .vr-layout {
+        flex: 1;
+        height: auto;
+        min-height: 0;
+    }
+
+    /* save space on the "Choose a ride" screen */
+    .vr-page:has(.vr-layout-three) .vistanav { display: none; }
+    .vr-page .vr-layout-three .vr-map-wrap { height: 34vh; }
+}
+
+/* ---------- Refined UI ---------- */
+.vr-more {
+    display: block;
+    width: 100%;
+    padding: 14px;
+    background: transparent;
+    border: none;
+    font: 600 15px "Figtree", "Helvetica Neue", Arial, sans-serif;
+    text-decoration: underline;
+    cursor: pointer;
+}
+.vr-empty { margin: 24px 12px 8px; text-align: center; color: #5e5e5e; }
+.vr-search, .vr-request { transition: background-color 0.15s ease; }
+.vr-search:focus-visible, .vr-request:focus-visible, .vr-more:focus-visible {
+    outline: 2px solid #276ef1;
+    outline-offset: 2px;
+}
+
+@media (min-width: 769px) {
+    .vr-layout { gap: 24px; padding: 24px 32px; }
+    .vr-layout-three { grid-template-columns: 360px minmax(400px, 1fr) minmax(360px, 1.2fr); }
+    .vr-panel { box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); }
+    .vr-field-wrap + .vr-field-wrap::before {
+        content: "";
+        position: absolute;
+        left: 21px;
+        top: -33px;
+        width: 2px;
+        height: 54px;
+        background: #000;
+        z-index: 1;
+    }
+
+    .vr-rides { border: 1px solid #e8e8e8; border-radius: 16px; overflow: hidden; }
+    .vr-rides-title { padding: 20px 20px 0; font-size: 28px; letter-spacing: -0.5px; }
+    .vr-rides-sub { margin: 4px 20px 12px; }
+    .vr-nocars { margin: 0 12px 12px; }
+    .vr-rides-list { padding: 4px 12px 12px; scrollbar-width: thin; }
+    .vr-section { margin: 8px 8px; font-size: 16px; }
+    .vr-ride { padding: 12px; margin-bottom: 8px; }
+    .vr-ride-icon { width: 88px; }
+    .vr-ride-icon img { width: 88px; }
+    .vr-ride-name { font-size: 18px; }
+    .vr-ride-time, .vr-ride-desc { font-size: 14px; }
+    .vr-ride-price { font-size: 18px; font-weight: 700; }
+
+    .vr-requestbar {
+        position: static;
+        padding: 12px 16px;
+        gap: 12px;
+        border-top: 1px solid #e8e8e8;
+        border-radius: 0;
+        box-shadow: none;
+    }
+    .vr-request { height: 52px; font-size: 17px; }
+}

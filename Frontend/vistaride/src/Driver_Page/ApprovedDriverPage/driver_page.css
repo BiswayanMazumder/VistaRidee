@@ -1680,3 +1680,104 @@
 .dov-dues { border: 2px solid #b45309; }
 .dov-dues-amount { font-size: 28px; font-weight: 700; margin: 6px 0; }
 .dov-dues-error { color: #b91c1c; }
+/* ===== Modern trip screen ===== */
+.dtf-panel { width: min(400px, calc(100% - 32px)); }
+.dtf-banner { padding: 20px; background: #000; font-size: 20px; line-height: 1.3; }
+.dtf-panel-body { padding: 16px 20px; min-height: 0; }
+.dtf-headline { font-size: 24px; }
+.dtf-eta { margin-bottom: 0; }
+.dtf-panel-body .dtf-rider-row { margin: 14px 0; padding: 14px 0; border-color: #eee; }
+.dtf-panel-body .dtf-payout strong { font-size: 20px; }
+.dtf-cash { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; padding: 14px 16px; border-radius: 14px; background: #fff4d6; font-size: 14px; }
+.dtf-cash strong { font-size: 22px; white-space: nowrap; }
+.dtf-route { margin-top: 0; gap: 16px; }
+.dtf-route li { position: relative; }
+.dtf-route li b { font-weight: 500; }
+.dtf-route li.now b { font-weight: 700; font-size: 16px; }
+.dtf-route li.done { opacity: 0.5; }
+.dtf-route li:first-child::after { content: ""; position: absolute; left: 5px; top: 20px; bottom: -18px; width: 2px; background: #d1d5db; }
+.dtf-panel-foot { padding: 14px 16px 16px; }
+.dtf-panel-foot .dtf-navigate { min-height: 48px; border-radius: 14px; background: #276ef1; }
+.dtf-panel-foot .dtf-primary, .dtf-swipe { flex-shrink: 0; border-radius: 14px; }
+.dtf-otp, .dtf-reject, .dtf-accept { border-radius: 14px; }
+
+/* ride request */
+.dtf-offer { max-height: 100%; overflow-y: auto; border-radius: 24px; }
+.dtf-offer-actions { position: sticky; bottom: 0; grid-template-columns: 1fr 2fr; margin: 18px -20px 0; padding: 12px 20px; background: #fff; }
+
+@media (min-width: 901px) {
+  .dtf-panel { border-radius: 24px; }
+  /* cash banner moves to the right so it no longer covers directions */
+  .dov-paybanner { top: 80px; right: 24px; left: auto; transform: none; }
+}
+@media (max-width: 900px) {
+  .dtf-panel { max-height: 70%; }
+  .dtf-banner { padding: 14px 20px; font-size: 17px; }
+}
+/* ===== Interactive trip buttons ===== */
+.dtf-actions { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 10px; }
+.dtf-tile { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 68px; border: 0; border-radius: 18px; background: #f1f2f4; color: #111; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: transform .12s ease, box-shadow .2s ease, filter .2s ease; }
+.dtf-tile svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.dtf-tile.go { background: #276ef1; color: #fff; }
+.dtf-tile.stop { background: #fdecec; color: #b42318; }
+.dtf-tile:hover, .dtf-primary:hover { filter: brightness(.95); box-shadow: 0 6px 16px rgba(0,0,0,.14); }
+.dtf-tile:active, .dtf-primary:active, .dtf-accept:active, .dtf-reject:active { transform: scale(.95); }
+.dtf-tile:focus-visible, .dtf-primary:focus-visible, .dtf-swipe:focus-within { outline: 3px solid #7aa2ff; outline-offset: 2px; }
+.dtf-tile:disabled { opacity: .5; cursor: not-allowed; }
+.dtf-swipe-fill { position: absolute; top: 0; bottom: 0; left: 0; background: #16a34a; border-radius: 14px; }
+.dtf-swipe input[type="range"]:active { cursor: grabbing; }
+@media (prefers-reduced-motion: reduce) {
+  .dtf-tile, .dtf-primary { transition: none; }
+}
+/* ===== Cancel trip sheet ===== */
+.dtf-sheet-back { position: fixed; inset: 0; z-index: 10001; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(0,0,0,.5); font-family: "Figtree", "Helvetica Neue", Arial, sans-serif; }
+.dtf-sheet { box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; width: min(380px, 100%); padding: 28px 24px 20px; border-radius: 28px; background: #fff; color: #111; text-align: center; animation: dtf-rise .22s ease-out; }
+.dtf-sheet-icon { display: grid; place-items: center; width: 56px; height: 56px; margin: 0 auto; border-radius: 50%; background: #fdecec; color: #b42318; font-size: 28px; font-weight: 700; }
+.dtf-sheet h2 { margin: 6px 0 0; font-size: 22px; }
+.dtf-sheet p { margin: 0 0 10px; color: #6b7280; font-size: 15px; line-height: 1.45; }
+.dtf-sheet-danger { min-height: 50px; border: 0; border-radius: 14px; background: #fdecec; color: #b42318; font: inherit; font-weight: 600; cursor: pointer; }
+.dtf-sheet button:disabled { opacity: .55; cursor: not-allowed; }
+@keyframes dtf-rise { from { transform: translateY(24px); opacity: 0; } }
+@media (max-width: 600px) {
+  .dtf-sheet-back { align-items: flex-end; padding: 0; }
+  .dtf-sheet { width: 100%; border-radius: 28px 28px 0 0; }
+}
+@media (prefers-reduced-motion: reduce) { .dtf-sheet { animation: none; } }
+
+/* more room for trip details on shorter screens */
+@media (max-height: 850px) {
+  .dtf-banner { padding: 12px 20px; font-size: 16px; }
+  .dtf-tile { flex-direction: row; min-height: 44px; }
+  .dtf-panel-foot .dtf-otp { padding: 8px; font-size: 22px; }
+  .dtf-panel-foot .dtf-primary { padding: 12px; }
+}
+/* ===== Mobile trip screen ===== */
+@media (max-width: 900px) {
+  .dtf-panel { left: 0; right: 0; bottom: 0; width: 100%; max-height: 76%; border-radius: 22px 22px 0 0; }
+  .dtf-banner { padding: 12px 16px; font-size: 15px; }
+  .dtf-panel-body { padding: 12px 16px; overscroll-behavior: contain; }
+  .dtf-headline { font-size: 19px; }
+  .dtf-eta { margin: 2px 0 0; font-size: 13px; }
+  .dtf-panel-body .dtf-rider-row { margin: 10px 0; padding: 10px 0; gap: 10px; }
+  .dtf-panel-body .dtf-avatar { width: 38px; height: 38px; font-size: 16px; }
+  .dtf-panel-body .dtf-payout strong { font-size: 17px; }
+  .dtf-cash { margin-top: 8px; padding: 10px 12px; }
+  .dtf-cash strong { font-size: 18px; }
+  .dtf-panel-foot { gap: 8px; padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px)); }
+  .dtf-actions { grid-auto-columns: minmax(0, 1fr); gap: 8px; }
+  .dtf-tile { flex-direction: column; gap: 3px; min-width: 0; min-height: 54px; padding: 6px 2px; border-radius: 14px; font-size: 12px; white-space: nowrap; }
+  .dtf-tile svg { width: 19px; height: 19px; }
+  .dtf-swipe-label { font-size: 15px; }
+  .dtf-trip .leaflet-control-zoom { display: none; }
+  .dov-paybanner { top: 68px; width: max-content; padding: 8px 14px; font-size: 13px; border-radius: 999px; white-space: nowrap; }
+  .dtf-offer-head { gap: 8px; padding: 12px; }
+  .dtf-offer-head h2 { font-size: 13px; }
+  .dtf-type { padding: 4px 10px; font-size: 12px; }
+}
+
+/* phone turned sideways: panel on the left */
+@media (max-width: 950px) and (max-height: 500px) and (orientation: landscape) {
+  .dtf-trip { left: 0; }
+  .dtf-panel { top: 8px; bottom: 8px; left: 8px; right: auto; width: 320px; max-height: none; border-radius: 18px; }
+  .dov-paybanner { left: auto; right: 8px; transform: none; }
+}

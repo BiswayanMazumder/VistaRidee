@@ -7593,6 +7593,8 @@ def payment_confirm(conn, uid):
         if not row:
             return error("Payment not found.", 404)
         pay_id, status, booking, trip_id = row
+        if booking.get("kind") == "prepay":
+            return error("Payment not found.", 404)
 
         if status == "booked":  # page reloaded: do not book twice
             cur.execute("SELECT trip_code, status FROM trips WHERE id = %s", (trip_id,))
@@ -7636,6 +7638,122 @@ def payment_confirm(conn, uid):
     except Exception:
         log.exception("payment_confirm: conversion tracking skipped")
     return jsonify({"ok": True, "status": "searching", "trip_code": trip["trip_code"]})
+
+
+# ------------------------- rider: prepay a cash trip -------------------------
+def apply_prepayment(cur, session_id):
+    """Turns a paid prepayment into an online trip. Safe to call twice. Caller commits.
+    Returns None (not a prepayment), 'unpaid', 'paid', 'refunded' or 'expired'."""
+    cur.execute(
+        "SELECT t.trip_code FROM trip_payments p JOIN trips t ON t.id = p.trip_id "
+        "WHERE p.session_id = %s AND p.booking->>'kind' = 'prepay'",
+        (session_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+
+    # lock order is always trip first, then payment
+    trip = lock_trip(cur, row[0])
+    cur.execute("SELECT id, status, amount FROM trip_payments WHERE session_id = %s FOR UPDATE", (session_id,))
+    pay_id, status, amount = cur.fetchone()
+    if status != "pending":
+        return {"booked": "paid", "refund_due": "refunded"}.get(status, status)
+
+    session = stripe.checkout.Session.retrieve(session_id)
+    if session.payment_status != "paid":
+        return "unpaid"
+
+    cur.execute("SELECT payment_method, rider_total - waiting_fee FROM trips WHERE id = %s", (trip["id"],))
+    method, fare = cur.fetchone()
+    # trip ended, or already paid by another session: give the money back
+    usable = (trip["status"] in ACTIVE_TRIP_STATUSES and method == "cash"
+              and abs(float(fare) - float(amount)) < 0.01)
+
+    cur.execute(
+        "UPDATE trip_payments SET status = %s, payment_intent = %s, updated_at = NOW() WHERE id = %s",
+        ("booked" if usable else "refund_due", session.payment_intent, pay_id),
+    )
+    if not usable:
+        return "refunded"
+
+    cur.execute("UPDATE trips SET payment_method = 'online' WHERE id = %s", (trip["id"],))
+    if trip["driver_id"]:
+        cur.execute(
+            "INSERT INTO notifications (user_id, kind, title, body) VALUES (%s, 'payment', %s, %s)",
+            (trip["driver_id"], "Rider paid online",
+             f"Don't collect the ₹{amount} fare for trip {trip['trip_code']}. Waiting charges are still cash."),
+        )
+    return "paid"
+
+
+@app.post("/api/rides/request/<trip_code>/prepay")
+@rider_db
+def ride_prepay(conn, uid, trip_code):
+    if not stripe.api_key:
+        return error("Online payment is not configured.", 500)
+
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)  # also stops double clicks creating two sessions
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        if trip["status"] not in ACTIVE_TRIP_STATUSES:
+            return error("This ride can no longer be paid online.", 409)
+        cur.execute("SELECT payment_method, rider_total - waiting_fee FROM trips WHERE id = %s", (trip["id"],))
+        method, fare = cur.fetchone()
+        if method != "cash":
+            return error("This ride is already paid.", 409)
+
+        # reuse an unfinished checkout instead of opening a second one
+        cur.execute(
+            "SELECT session_id FROM trip_payments WHERE trip_id = %s AND status = 'pending' "
+            "AND booking->>'kind' = 'prepay' ORDER BY id DESC LIMIT 1",
+            (trip["id"],),
+        )
+        row = cur.fetchone()
+        if row:
+            old = stripe.checkout.Session.retrieve(row[0])
+            if old.payment_status == "paid":
+                result = apply_prepayment(cur, row[0])
+                conn.commit()
+                if result == "refunded":
+                    process_refunds()
+                return jsonify({"ok": True, "status": result})
+            if old.status == "open":
+                conn.commit()
+                return jsonify({"ok": True, "url": old.url})
+            cur.execute("UPDATE trip_payments SET status = 'expired' WHERE session_id = %s", (row[0],))
+
+        path = body_dict().get("return_path")
+        session = new_checkout(
+            "Vistaride trip fare",
+            fare,
+            return_url(path, f"code={trip['trip_code']}&prepay_session={{CHECKOUT_SESSION_ID}}"),
+            return_url(path, f"code={trip['trip_code']}&prepay=cancelled"),
+            g.session_user.get("email"),
+        )
+        cur.execute(
+            "INSERT INTO trip_payments (rider_id, session_id, amount, booking, trip_id) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (uid, session.id, fare, Json({"kind": "prepay"}), trip["id"]),
+        )
+    conn.commit()
+    return jsonify({"ok": True, "url": session.url})
+
+
+@app.post("/api/payments/prepay/confirm")
+@rider_db
+def ride_prepay_confirm(conn, uid):
+    session_id = str(body_dict().get("session_id") or "")[:255]
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM trip_payments WHERE session_id = %s AND rider_id = %s", (session_id, uid))
+        result = apply_prepayment(cur, session_id) if cur.fetchone() else None
+    conn.commit()
+    if result is None:
+        return error("Payment not found.", 404)
+    if result == "refunded":
+        process_refunds()
+    return jsonify({"ok": True, "status": result})
 
 
 # ------------------------- driver: pay commission on cash trips -------------------------
@@ -7734,6 +7852,9 @@ def payments_reconcile():
             )
             for pay_id, session_id in cur.fetchall():
                 try:
+                    if apply_prepayment(cur, session_id) not in (None, "unpaid"):
+                        conn.commit()
+                        continue
                     cur.execute(
                         "SELECT 1 FROM trip_payments WHERE id = %s AND status = 'pending' "
                         "FOR UPDATE SKIP LOCKED", (pay_id,)

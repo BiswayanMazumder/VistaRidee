@@ -28,7 +28,7 @@ const instruction = (steps) => {
   const m = next.maneuver || {}
   const road = next.name ? ` onto ${next.name}` : ''
   let what
-  if (m.type === 'arrive') what = 'Arrive at your destination'
+  if (m.type === 'arrive') what = 'Arrive'
   else if (!m.modifier || m.modifier === 'straight') what = `Continue straight${road}`
   else what = `Turn ${m.modifier}${road}`
   return `${what} in ${fmtDist(steps[0].distance)}`
@@ -181,24 +181,20 @@ const TripMap = ({ driver, pickup, drop, route, fit, fitKey, interactive = true 
 const SwipeButton = ({ label, onDone, disabled }) => {
   const [v, setV] = useState(0)
   const release = () => {
-    if (v >= 95 && !disabled) onDone()
+    if (v >= 95 && !disabled) {
+      if (navigator.vibrate) navigator.vibrate(40)
+      onDone()
+    }
     setV(0)
   }
   return (
     <div className={`dtf-swipe ${disabled ? 'disabled' : ''}`}>
-      <span className="dtf-swipe-label" style={{ opacity: Math.max(0, 1 - v / 50) }}>
-        {label}
-      </span>
+      <div className="dtf-swipe-fill" style={{ width: `calc((100% - 56px) * ${v / 100} + 56px)` }} />
+      <span className="dtf-swipe-label" style={{ opacity: Math.max(0, 1 - v / 60) }}>{label}</span>
       <input
-        type="range"
-        min="0"
-        max="100"
-        value={v}
-        disabled={disabled}
-        aria-label={label}
+        type="range" min="0" max="100" value={v} disabled={disabled} aria-label={label}
         onChange={(e) => setV(Number(e.target.value))}
-        onPointerUp={release}
-        onKeyUp={release}
+        onPointerUp={release} onPointerCancel={() => setV(0)} onKeyUp={release}
       />
     </div>
   )
@@ -325,6 +321,16 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
   const openNavigation = () => {
     startNavigation(navTarget, driver)
   }
+  const [copied, setCopied] = useState(false)
+  const copyAddress = async () => {
+    try {
+      await navigator.clipboard.writeText(navTarget.address)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch (e) {
+      setCopied(false)
+    }
+  }
   let banner = ''
   let headline = ''
   if (stage === 'accepted') {
@@ -360,55 +366,54 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
 
         <div className="dtf-panel-body">
           <h2 className="dtf-headline">{headline}</h2>
-          {eta && stage !== 'arrived' && <p className="dtf-eta">ETA {eta}</p>}
+          {eta && stage !== 'arrived' && <p className="dtf-eta">Arriving at {eta}</p>}
+
+          {stage === 'in_progress' && trip.collect_cash > 0 && (
+            <div className="dtf-cash">
+              <span>
+                Collect cash at drop-off
+                {trip.payment_method === 'online'
+                  ? ' (waiting charge only)'
+                  : waiting && waiting.fee > 0 ? ` (includes ${money(waiting.fee)} waiting)` : ''}
+              </span>
+              <strong>{money(trip.collect_cash)}</strong>
+            </div>
+          )}
+
+          {stage === 'arrived' && waiting && (
+            <div className="dtf-cash" role="timer">
+              <span>{freeLeft > 0 ? 'Free waiting left' : 'Waiting charge'}</span>
+              <strong>
+                {freeLeft > 0
+                  ? `${Math.floor(freeLeft / 60)}:${String(freeLeft % 60).padStart(2, '0')}`
+                  : money(liveFee)}
+              </strong>
+            </div>
+          )}
 
           <div className="dtf-rider-row">
             <div className="dtf-avatar">{initial(trip.rider_name)}</div>
             <div className="dtf-rider-info">
-              <strong>
-                {trip.rider_name} • {trip.rider_rating !== null ? trip.rider_rating.toFixed(2) : 'New'} ★
-              </strong>
-              <span>{trip.rider_trips} trips</span>
+              <strong>{trip.rider_name}</strong>
+              <span>
+                {trip.rider_rating !== null ? `${trip.rider_rating.toFixed(2)} ★` : 'New rider'}, {trip.rider_trips} trips
+              </span>
+            </div>
+            <div className="dtf-payout">
+              <strong>{money(trip.payout)}</strong>
+              <span>{trip.ride_name || 'Ride'}{trip.surge > 0 ? `, ${money(trip.surge)} surge` : ''}</span>
             </div>
           </div>
 
-          {stage === 'arrived' && waiting && (
-            <p className="dtf-note" role="timer">
-              {freeLeft > 0
-                ? `Free waiting: ${Math.floor(freeLeft / 60)}:${String(freeLeft % 60).padStart(2, '0')} left`
-                : `Waiting charge: ${money(liveFee)}`}
-            </p>
-          )}
-
-          {stage === 'in_progress' && trip.collect_cash > 0 && (
-            <p className="dtf-note">
-              <strong>Collect {money(trip.collect_cash)} in cash at drop-off</strong>
-              {trip.payment_method === 'online'
-                ? ' (waiting charge only, the fare is already paid online)'
-                : waiting && waiting.fee > 0
-                  ? ` (includes ${money(waiting.fee)} waiting charge)`
-                  : ''}
-            </p>
-          )}
-
-          <div className="dtf-facts">
-            <div><span>Trip Type</span><strong>{trip.ride_name || '—'}</strong></div>
-            <div>
-              <span>Estimated Payout</span>
-              <strong>{money(trip.payout)}{trip.surge > 0 ? ` (incl. ${money(trip.surge)} surge)` : ''}</strong>
-            </div>
-          </div>
-
-          <ul className="dtf-stops">
-            <li>
+          <ul className="dtf-stops dtf-route">
+            <li className={toDrop ? 'done' : 'now'}>
               <i className="dot green" />
               <span>
-                <small>Pickup</small>
+                <small>{toDrop ? 'Picked up' : 'Pickup'}</small>
                 <b>{trip.pickup.address}</b>
-                {stage !== 'accepted' && <em className="ok">✓ Completed</em>}
               </span>
             </li>
-            <li>
+            <li className={toDrop ? 'now' : ''}>
               <i className="dot black" />
               <span>
                 <small>Dropoff</small>
@@ -420,22 +425,32 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
         </div>
 
         <div className="dtf-panel-foot">
-          <button type="button" className="dtf-navigate" onClick={openNavigation}>
-            ➤ {navLabel}
-          </button>
+          <div className="dtf-actions">
+            {stage !== 'arrived' && (
+              <button type="button" className="dtf-tile go" onClick={openNavigation} aria-label={navLabel}>
+                <svg viewBox="0 0 24 24"><path d="M3 11l18-8-8 18-2-8-8-2z" /></svg>
+                Navigate
+              </button>
+            )}
+            <button type="button" className="dtf-tile" onClick={copyAddress}>
+              <svg viewBox="0 0 24 24"><path d={copied ? 'M5 13l4 4L19 7' : 'M9 9h11v11H9zM5 15H4V4h11v1'} /></svg>
+              {copied ? 'Copied' : 'Copy address'}
+            </button>
+            {stage !== 'in_progress' && (
+              <button type="button" className="dtf-tile stop" disabled={busy} onClick={onCancel}>
+                <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                Cancel trip
+              </button>
+            )}
+          </div>
 
           {stage === 'accepted' && (
-            <>
-              <button type="button" className="dtf-primary" disabled={busy} onClick={onArrived}>
-                {busy ? 'Updating…' : "I've arrived at pickup"}
-              </button>
-              <button type="button" className="dtf-cancel" disabled={busy} onClick={onCancel}>Cancel trip</button>
-            </>
+            <SwipeButton label={busy ? 'Updating…' : 'Slide when you arrive'} disabled={busy} onDone={onArrived} />
           )}
 
           {stage === 'arrived' && (
             <>
-              <label className="dtf-otp-label" htmlFor="dtf-otp">Rider's 4-digit PIN</label>
+              <label className="dtf-otp-label" htmlFor="dtf-otp">Ask the rider for their PIN</label>
               <input
                 id="dtf-otp"
                 className="dtf-otp"
@@ -452,14 +467,13 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
               />
               {otpError && <p className="dtf-otp-error" role="alert">{otpError}</p>}
               <button type="button" className="dtf-primary" disabled={busy || otp.length !== 4} onClick={submitOtp}>
-                {busy ? 'Verifying…' : 'Verify PIN & Start Trip'}
+                {busy ? 'Verifying…' : 'Start trip'}
               </button>
-              <button type="button" className="dtf-cancel" disabled={busy} onClick={onCancel}>Cancel trip</button>
             </>
           )}
 
           {stage === 'in_progress' && (
-            <SwipeButton label="Swipe to Complete Trip →" disabled={busy} onDone={onComplete} />
+            <SwipeButton label="Slide to complete trip" disabled={busy} onDone={onComplete} />
           )}
         </div>
       </section>
@@ -474,6 +488,12 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
   const [trip, setTrip] = useState(null)
   const [summary, setSummary] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+
+  const tripCode = trip ? trip.trip_code : null
+  useEffect(() => {
+    setConfirmCancel(false)
+  }, [tripCode])
 
   const cb = useRef({ onChange, onNotice })
   cb.current = { onChange, onNotice }
@@ -640,7 +660,6 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
 
   const cancelTrip = async () => {
     if (!trip || busy) return
-    if (!window.confirm('Cancel this trip? Frequent cancellations lower your rating.')) return
     setBusy(true)
     try {
       await tripAction('cancel')
@@ -653,6 +672,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
       cb.current.onNotice(e.message)
     } finally {
       setBusy(false)
+      setConfirmCancel(false)
     }
   }
 
@@ -660,7 +680,27 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     <>
       {trip && (
         <ActiveTrip trip={trip} busy={busy} onArrived={arrived} onStart={startTrip}
-          onComplete={complete} onCancel={cancelTrip} />
+          onComplete={complete} onCancel={() => setConfirmCancel(true)} />
+      )}
+
+      {trip && confirmCancel && (
+        <div className="dtf-sheet-back" onClick={() => !busy && setConfirmCancel(false)}>
+          <div
+            className="dtf-sheet" role="alertdialog" aria-modal="true" aria-labelledby="dtf-cancel-title"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.key === 'Escape' && !busy && setConfirmCancel(false)}
+          >
+            <div className="dtf-sheet-icon">!</div>
+            <h2 id="dtf-cancel-title">Cancel this trip?</h2>
+            <p>{trip.rider_name} is expecting you. Frequent cancellations lower your rating.</p>
+            <button type="button" className="dtf-primary" autoFocus disabled={busy} onClick={() => setConfirmCancel(false)}>
+              Keep trip
+            </button>
+            <button type="button" className="dtf-sheet-danger" disabled={busy} onClick={cancelTrip}>
+              {busy ? 'Cancelling…' : 'Yes, cancel trip'}
+            </button>
+          </div>
+        </div>
       )}
 
       {!trip && offer && left > 0 && (

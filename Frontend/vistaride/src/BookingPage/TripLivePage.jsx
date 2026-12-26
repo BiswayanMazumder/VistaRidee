@@ -13,7 +13,8 @@ const short = (a) => (a || '').split(',')[0].trim()
 
 const TripLivePage = () => {
   const navigate = useNavigate()
-  const [params] = useSearchParams()
+  const [params, setParams] = useSearchParams()
+  const [paying, setPaying] = useState(false)
   const [code, setCode] = useState(params.get('code') || '')
   const [data, setData] = useState(null)
   const [notice, setNotice] = useState('')
@@ -33,10 +34,56 @@ const TripLivePage = () => {
   const tripLineRef = useRef(null)
   const lastRouteRef = useRef({ key: '', at: 0 })
   const fittedRef = useRef('')
+  const focusRef = useRef([])
+
+  const fitMap = (points) => {
+    const map = mapRef.current
+    if (!map || !points || !points.length) return
+    if (points.length === 1) {
+      map.panTo(points[0])
+      map.setZoom(16)
+      return
+    }
+    const b = new window.google.maps.LatLngBounds()
+    points.forEach((p) => b.extend(p))
+    map.fitBounds(
+      b,
+      window.innerWidth > 768
+        ? { top: 80, bottom: 80, left: 480, right: 80 }
+        : { top: 40, bottom: 50, left: 40, right: 40 }
+    )
+  }
   const prevStatusRef = useRef(null)
 
   useEffect(() => {
     document.title = 'Your ride | Vistaride'
+  }, [])
+
+  // back from Stripe after prepaying
+  const prepaySession = params.get('prepay_session')
+  const prepayCancelled = params.get('prepay') === 'cancelled'
+  useEffect(() => {
+    if (!prepaySession && !prepayCancelled) return
+    setParams({ code: params.get('code') }, { replace: true })
+    if (prepayCancelled) {
+      setNotice('Payment not completed. You can still pay cash.')
+      return
+    }
+    apiPost('/api/payments/prepay/confirm', { session_id: prepaySession })
+      .then((r) => {
+        if (r.status === 'paid') setNotice('Payment received. No need to pay the fare in cash.')
+        else if (r.status === 'refunded') setNotice('Your payment could not be applied and is being refunded.')
+        else setNotice('Payment was not completed.')
+      })
+      .catch((e) => setNotice((e && e.message) || 'Could not check your payment yet.'))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prepaySession, prepayCancelled])
+
+  // browser "back" from Stripe restores the page with the button still busy
+  useEffect(() => {
+    const reset = () => setPaying(false)
+    window.addEventListener('pageshow', reset)
+    return () => window.removeEventListener('pageshow', reset)
   }, [])
 
   // no ?code= in the URL: find the rider's live trip
@@ -69,7 +116,12 @@ const TripLivePage = () => {
           setEnded(
             d.reason === 'no_drivers'
               ? { title: 'No drivers available', text: 'We could not find a driver nearby. Please try again.' }
-              : { title: 'Ride cancelled', text: 'This ride was cancelled.' }
+              : {
+                  title: 'Ride cancelled',
+                  text: d.paid_online
+                    ? 'This ride was cancelled. Your online payment is being refunded.'
+                    : 'This ride was cancelled.',
+                }
           )
         } else {
           const prev = prevStatusRef.current
@@ -236,10 +288,9 @@ const TripLivePage = () => {
         if (status !== 'in_progress' && !tripLineRef.current) {
           setLine(tripLineRef, await getPath(pickup, drop), '#276ef1', true)
         }
+        focusRef.current = focus
         if (fittedRef.current !== status && focus.length) {
-          const b = new g.LatLngBounds()
-          focus.forEach((p) => b.extend(p))
-          map.fitBounds(b, { top: 70, bottom: 50, left: 40, right: 40 })
+          fitMap(focus)
           fittedRef.current = status
         }
       } catch (e) {
@@ -267,7 +318,9 @@ const TripLivePage = () => {
         title: 'Ride cancelled',
         text: r.fee > 0
           ? 'A cancellation fee of ₹' + Number(r.fee).toFixed(2) + ' applies because your driver was already on the way.'
-          : 'You have not been charged.',
+          : r.refunded
+            ? 'Your online payment is being refunded.'
+            : 'You have not been charged.',
       })
     } catch (e) {
       setShowCancel(false)
@@ -275,6 +328,23 @@ const TripLivePage = () => {
     } finally {
       setCancelling(false)
     }
+  }
+
+  const payNow = async () => {
+    setPaying(true)
+    try {
+      const r = await apiPost('/api/rides/request/' + code + '/prepay', {
+        return_path: window.location.pathname,
+      })
+      if (r.url) {
+        window.location.assign(r.url)
+        return
+      }
+      setNotice(r.status === 'paid' ? 'This ride is already paid.' : 'Your earlier payment is being refunded.')
+    } catch (e) {
+      setNotice((e && e.message) || 'Could not start the payment')
+    }
+    setPaying(false)
   }
 
   const shareTrip = async () => {
@@ -299,6 +369,7 @@ const TripLivePage = () => {
   const cancelInfo = data && data.cancel
   const searching = status === 'searching'
   const earlyStage = status === 'accepted' || status === 'arrived'
+  const step = ['accepted', 'arrived', 'in_progress'].indexOf(status)
 
   let headline = 'Loading your ride…'
   let sub = ''
@@ -321,169 +392,170 @@ const TripLivePage = () => {
     badge = 'Trip in progress'
   }
 
-  return (
-    <div>
+    return (
+    <div className="vl-page">
       <BookingPageHeader />
-      <div className="vt-layout vt-layout-live">
-        <div className="vt-card vt-live">
+      <main className="vl">
+        <div className="vl-mapwrap">
+          <div ref={mapDivRef} className="vl-map" />
+          {data && !ended && (
+            <button className="vl-recenter" onClick={() => fitMap(focusRef.current)}>
+              Recenter
+            </button>
+          )}
+        </div>
+
+        <section className="vl-sheet">
+          <div className="vl-grab" />
           {ended ? (
-            <div className="vt-ended">
-              <h1>{ended.title}</h1>
-              <p>{ended.text}</p>
-              <button className="vt-btn-black" onClick={() => navigate(BOOKING_PATH, { replace: true })}>
+            <>
+              <h1 className="vl-title">{ended.title}</h1>
+              <p className="vl-sub">{ended.text}</p>
+              <button className="vl-primary" onClick={() => navigate(BOOKING_PATH, { replace: true })}>
                 Book another ride
               </button>
-            </div>
+            </>
           ) : !data ? (
-            <div className="vt-loading">Loading your ride…</div>
+            <div className="vl-bar vl-loading" aria-label="Loading your ride" />
           ) : (
             <>
-              <div className="vt-col">
-                <h1 className="vt-h1">{headline}</h1>
-                <p className="vt-sub">{sub}</p>
-                <span className="vt-badge">{badge}</span>
-
-                {notice && <div className="vt-notice" role="status">{notice}</div>}
-
-                {earlyStage && (
-                  <div className="vt-box">
-                    <div className="vt-box-title">OTP / PIN to start trip</div>
-                    <div className="vt-otp">{(data.otp || '----').split('').join(' ')}</div>
-                    <p className="vt-muted">
-                      Share this OTP with {driver ? driver.name.split(' ')[0] : 'your driver'} once he arrives to verify and start your trip.
-                    </p>
+              <header className="vl-head">
+                <div>
+                  <h1 className="vl-title">{headline}</h1>
+                  <p className="vl-sub">{sub}</p>
+                </div>
+                {status === 'accepted' && driver && driver.eta_min != null && (
+                  <div className="vl-eta">
+                    <b>{driver.eta_min}</b>
+                    <span>min</span>
                   </div>
                 )}
+              </header>
 
-                {status === 'arrived' && waiting && (
-                  <div className="vt-box" role="timer">
-                    <div className="vt-box-title">
-                      {freeLeft > 0
-                        ? `Free waiting: ${Math.floor(freeLeft / 60)}:${String(freeLeft % 60).padStart(2, '0')} left`
-                        : `Waiting charge: ₹${liveFee.toFixed(2)}`}
+              {searching ? (
+                <div className="vl-bar vl-loading" />
+              ) : (
+                <div className="vl-steps" aria-label={badge}>
+                  {['Driver coming', 'At pickup', 'On trip'].map((label, i) => (
+                    <div key={label} className={i <= step ? 'vl-step on' : 'vl-step'}>{label}</div>
+                  ))}
+                </div>
+              )}
+
+              {notice && <div className="vl-notice" role="status">{notice}</div>}
+
+              {status === 'arrived' && waiting && (
+                <div className={freeLeft > 0 ? 'vl-wait' : 'vl-wait paid'} role="timer">
+                  <b>
+                    {freeLeft > 0
+                      ? `Free waiting: ${Math.floor(freeLeft / 60)}:${String(freeLeft % 60).padStart(2, '0')} left`
+                      : `Waiting charge: ₹${liveFee.toFixed(2)}`}
+                  </b>
+                  <span>
+                    After {waiting.free_seconds / 60} minutes, waiting costs ₹{waiting.rate_per_min} per minute.
+                    {trip.payment_method === 'online' && ' Pay this charge in cash to your driver at drop-off.'}
+                  </span>
+                </div>
+              )}
+
+              {earlyStage && (
+                <div className="vl-pin">
+                  <div>
+                    <b>Your ride PIN</b>
+                    <span>Share it only after checking the number plate</span>
+                  </div>
+                  <div className="vl-digits">
+                    {(data.otp || '----').split('').map((d, i) => <i key={i}>{d}</i>)}
+                  </div>
+                </div>
+              )}
+
+              {driver && !searching && (
+                <div className="vl-card">
+                  <div className="vl-driver">
+                    {driver.avatar_url ? (
+                      <img className="vl-avatar" src={driver.avatar_url} alt="" />
+                    ) : (
+                      <div className="vl-avatar">{(driver.name || 'D').charAt(0).toUpperCase()}</div>
+                    )}
+                    <div className="vl-grow">
+                      <b>{driver.name}</b>
+                      <span>
+                        {driver.rating != null && `★ ${driver.rating.toFixed(2)}`}
+                        {driver.trips > 0 && ` (${driver.trips}+ trips)`}
+                      </span>
                     </div>
-                    <p className="vt-muted">
-                      After {waiting.free_seconds / 60} minutes, waiting costs ₹{waiting.rate_per_min} per minute.
-                      {trip.payment_method === 'online' && ' Pay this charge in cash to your driver at drop-off.'}
-                    </p>
-                  </div>
-                )}
-
-                {searching && (
-                  <div className="vt-box vt-searching">
-                    <div className="vt-spinner" />
-                    <span>Searching for nearby drivers…</span>
-                  </div>
-                )}
-
-                {driver && !searching && (
-                  <div className="vt-box">
-                    <div className="vt-driver">
-                      {driver.avatar_url ? (
-                        <img className="vt-avatar" src={driver.avatar_url} alt="" />
-                      ) : (
-                        <div className="vt-avatar vt-avatar-letter">{(driver.name || 'D').charAt(0).toUpperCase()}</div>
-                      )}
-                      <div>
-                        <div className="vt-driver-name">
-                          {driver.name}
-                          {driver.rating != null && <> • {driver.rating.toFixed(2)} <span className="vt-star">★</span></>}
-                          {driver.trips > 0 && <span className="vt-muted"> ({driver.trips}+ trips)</span>}
-                        </div>
-                        <div className="vt-driver-car">
-                          {[driver.vehicle, driver.plate].filter(Boolean).join(' • ')}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="vt-contact">
-                      <a
-                        className={'vt-btn-black vt-call' + (driver.phone ? '' : ' vt-disabled')}
-                        href={driver.phone ? 'tel:' + driver.phone : undefined}
-                      >
-                        📞 Call Driver
-                      </a>
-                      <input
-                        className="vt-msg"
-                        placeholder={'Message ' + driver.name.split(' ')[0] + '…'}
-                        value={msg}
-                        onChange={(e) => setMsg(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
-                      />
+                    <div className="vl-car">
+                      <b>{driver.plate}</b>
+                      <span>{driver.vehicle}</span>
                     </div>
                   </div>
-                )}
+                  <div className="vl-contact">
+                    <input
+                      placeholder={'Message ' + driver.name.split(' ')[0]}
+                      value={msg}
+                      onChange={(e) => setMsg(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && sendMessage()}
+                    />
+                    {msg.trim() && <button onClick={sendMessage}>Send</button>}
+                    {driver.phone && <a href={'tel:' + driver.phone}>Call</a>}
+                  </div>
+                </div>
+              )}
+
+              <div className="vl-actions">
+                <button onClick={shareTrip} disabled={!driver}>Share trip</button>
+                <button onClick={() => setShowSafety((s) => !s)} aria-expanded={showSafety}>Safety</button>
+                <a className="vl-sos" href="tel:112">SOS 112</a>
               </div>
 
-              <div className="vt-col vt-col-side">
-                <a className="vt-sos" href="tel:112">
-                  <div className="vt-sos-title">🚨 SOS • Emergency Assistance</div>
-                  <div className="vt-sos-sub">(Police &amp; Contacts)</div>
-                </a>
-                <button className="vt-action" onClick={shareTrip} disabled={!driver}>
-                  Share Live Trip
-                </button>
-                <button className="vt-action" onClick={() => setShowSafety((s) => !s)}>
-                  <b>Safety Toolkit</b>
-                  <span className="vt-muted">PIN verification, 24/7 support</span>
-                </button>
-                {showSafety && (
-                  <ul className="vt-safety">
-                    <li>Check the number plate and driver photo before you get in.</li>
-                    <li>Only share your PIN once you have verified the driver.</li>
-                    <li>Use “Share Live Trip” so someone you trust knows where you are.</li>
-                    <li>In an emergency, tap SOS to call 112.</li>
-                  </ul>
-                )}
-                {(earlyStage || searching) && (
-                  <button className="vt-cancel-link" onClick={() => setShowCancel(true)}>
-                    Cancel Ride
-                  </button>
-                )}
+              {showSafety && (
+                <ul className="vl-safety">
+                  <li>Check the number plate and driver photo before you get in.</li>
+                  <li>Only share your PIN once you have verified the driver.</li>
+                  <li>Share your trip so someone you trust knows where you are.</li>
+                  <li>In an emergency, tap SOS to call 112.</li>
+                </ul>
+              )}
 
-                {trip && (
-                  <div className="vt-box vt-route">
-                    <div className="vt-stop">
-                      <span className="vt-dot vt-dot-green" />
+              {trip && (
+                <div className="vl-card">
+                  <div className="vl-stop">{trip.pickup.address}</div>
+                  <div className="vl-stop drop">{trip.drop.address}</div>
+                  <div className="vl-fare">
+                    {trip.payment_method === 'online'
+                      ? <span className="vl-paid">✓ Paid online</span>
+                      : <span>Pay cash to driver</span>}
+                    <b>₹{(trip.payment_method === 'online' ? trip.fare - billedWait : trip.fare).toFixed(2)}</b>
+                  </div>
+                  {trip.payment_method === 'cash' && (
+                    <div className="vl-prepay">
                       <div>
-                        <div className="vt-stop-name">{short(trip.pickup.address)}</div>
-                        <div className="vt-stop-addr">{trip.pickup.address}</div>
+                        <b>Skip the cash</b>
+                        <span>{billedWait > 0 ? 'Waiting charge stays cash' : 'Pay the fare online now'}</span>
                       </div>
+                      <button onClick={payNow} disabled={paying}>
+                        {paying ? 'Opening…' : `Pay ₹${(trip.fare - billedWait).toFixed(2)}`}
+                      </button>
                     </div>
-                    <div className="vt-stop">
-                      <span className="vt-dot vt-dot-black" />
-                      <div>
-                        <div className="vt-stop-name">Destination</div>
-                        <div className="vt-stop-addr">{trip.drop.address}</div>
-                      </div>
-                    </div>
-                    <div className="vt-pay">
+                  )}
+                  {billedWait > 0 && (
+                    <span className="vl-small">
                       {trip.payment_method === 'online'
-                        ? `💳 ₹${(trip.fare - billedWait).toFixed(2)} • Paid online`
-                        : `💵 ₹${trip.fare.toFixed(2)} • Pay cash to driver`}
-                      {billedWait > 0 && (
-                        <div className="vt-muted">
-                          {trip.payment_method === 'online'
-                            ? `Pay ₹${billedWait.toFixed(2)} waiting charge in cash at drop-off`
-                            : `Includes ₹${billedWait.toFixed(2)} waiting charge`}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+                        ? `Pay ₹${billedWait.toFixed(2)} waiting charge in cash at drop-off`
+                        : `Includes ₹${billedWait.toFixed(2)} waiting charge`}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {(earlyStage || searching) && (
+                <button className="vl-cancel" onClick={() => setShowCancel(true)}>Cancel ride</button>
+              )}
             </>
           )}
-        </div>
-
-        <div className="vt-map-wrap">
-          <div ref={mapDivRef} className="vt-map" />
-          {status === 'accepted' && driver && driver.eta_min != null && (
-            <div className="vt-map-chip">
-              ETA {driver.eta_min} min{driver.distance_km != null ? ' • ' + driver.distance_km + ' km' : ''}
-            </div>
-          )}
-        </div>
-      </div>
+        </section>
+      </main>
 
       {showCancel && (
         <div className="vt-modal-bg" onClick={() => !cancelling && setShowCancel(false)}>
@@ -502,6 +574,7 @@ const TripLivePage = () => {
             ) : (
               <p>You will not be charged.</p>
             )}
+            {trip && trip.payment_method === 'online' && <p>Your online payment will be refunded.</p>}
             <button className="vt-btn-black" onClick={() => setShowCancel(false)} disabled={cancelling}>
               Keep my ride
             </button>

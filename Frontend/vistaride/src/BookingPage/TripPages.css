@@ -182,3 +182,95 @@
   .vt-actions { flex-direction: column; }
   .vt-contact { flex-direction: column; }
 }
+.vl-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; font-family: "Figtree", "Helvetica Neue", Arial, sans-serif; color: #000; }
+.vl { position: relative; flex: 1; min-height: 0; }
+.vl-mapwrap, .vl-map { position: absolute; inset: 0; }
+.vl-recenter { position: absolute; top: 16px; right: 16px; padding: 10px 16px; border: 0; border-radius: 999px; background: #fff; box-shadow: 0 2px 10px #0003; font: 600 14px inherit; cursor: pointer; }
+.vl-sheet { position: absolute; top: 20px; bottom: 20px; left: 20px; width: 420px; box-sizing: border-box; overflow-y: auto; padding: 24px; background: #fff; border-radius: 24px; box-shadow: 0 10px 40px #0003; display: flex; flex-direction: column; gap: 16px; }
+.vl-sheet > * { flex-shrink: 0; }
+.vl-grab { display: none; }
+.vl-head { display: flex; justify-content: space-between; gap: 16px; }
+.vl-title { margin: 0; font-size: 26px; line-height: 1.15; letter-spacing: -0.5px; }
+.vl-sub { margin: 6px 0 0; color: #5e5e5e; line-height: 1.4; }
+.vl-eta { align-self: flex-start; min-width: 64px; padding: 8px; border-radius: 14px; background: #000; color: #fff; text-align: center; }
+.vl-eta b { display: block; font-size: 28px; line-height: 1; }
+.vl-steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.vl-step { border-top: 4px solid #e8e8e8; padding-top: 6px; font-size: 12px; color: #767676; }
+.vl-step.on { border-color: #000; color: #000; font-weight: 600; }
+.vl-bar { height: 4px; border-radius: 4px; background: linear-gradient(90deg, #eee 30%, #000 50%, #eee 70%) 0 0 / 200% 100%; }
+.vl-loading { animation: vl-slide 1.4s linear infinite; }
+@keyframes vl-slide { to { background-position: -200% 0; } }
+.vl-notice, .vl-wait { padding: 12px 14px; border-radius: 14px; background: #eef3fe; font-size: 14px; }
+.vl-wait { background: #e9f6ef; }
+.vl-wait.paid { background: #fff4e5; }
+.vl-wait b, .vl-wait span, .vl-pin b, .vl-pin span, .vl-driver b, .vl-driver span { display: block; }
+.vl-pin { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-radius: 16px; background: #f3f3f3; }
+.vl-pin span, .vl-driver span, .vl-small { font-size: 13px; color: #5e5e5e; }
+.vl-digits { display: flex; gap: 4px; }
+.vl-digits i { width: 30px; height: 40px; display: grid; place-items: center; border-radius: 8px; background: #000; color: #fff; font: 700 20px inherit; }
+.vl-card { border: 1px solid #e8e8e8; border-radius: 18px; padding: 16px; }
+.vl-driver { display: flex; align-items: center; gap: 12px; }
+.vl-avatar { width: 52px; height: 52px; border-radius: 50%; object-fit: cover; flex-shrink: 0; display: grid; place-items: center; background: #eee; font-weight: 700; font-size: 20px; }
+.vl-grow { flex: 1; min-width: 0; }
+.vl-car { text-align: right; }
+.vl-car b { font-size: 18px; letter-spacing: 0.5px; }
+.vl-contact { display: flex; gap: 8px; margin-top: 14px; }
+.vl-contact input { flex: 1; min-width: 0; height: 46px; border: 0; border-radius: 999px; padding: 0 16px; background: #f3f3f3; font: inherit; font-size: 16px; }
+.vl-contact a, .vl-contact button { height: 46px; padding: 0 20px; display: grid; place-items: center; border: 0; border-radius: 999px; background: #000; color: #fff; font: 600 15px inherit; text-decoration: none; cursor: pointer; }
+.vl-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.vl-actions > * { height: 48px; display: grid; place-items: center; border: 0; border-radius: 14px; background: #f3f3f3; color: #000; font: 600 14px inherit; text-decoration: none; cursor: pointer; }
+.vl-actions .vl-sos { background: #fdecea; color: #c5221f; }
+.vl-actions button:disabled { opacity: 0.4; }
+.vl-safety { margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.6; }
+.vl-stop { position: relative; padding: 0 0 14px 24px; font-size: 14px; line-height: 1.4; }
+.vl-stop::before { content: ""; position: absolute; left: 2px; top: 4px; width: 10px; height: 10px; border-radius: 50%; background: #05944f; }
+.vl-stop:not(.drop)::after { content: ""; position: absolute; left: 6px; top: 18px; bottom: 0; width: 2px; background: #ddd; }
+.vl-stop.drop::before { border-radius: 0; background: #000; }
+.vl-fare { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid #eee; padding-top: 12px; }
+.vl-fare b { font-size: 20px; }
+.vl-paid { padding: 6px 12px; border-radius: 999px; background: #e9f6ef; color: #04703c; font-size: 13px; font-weight: 700; }
+.vl-prepay { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0 4px; padding: 12px 12px 12px 16px; border-radius: 16px; background: #f3f3f3; }
+.vl-prepay b, .vl-prepay span { display: block; }
+.vl-prepay b { font-size: 15px; }
+.vl-prepay span { font-size: 13px; color: #5e5e5e; }
+.vl-prepay button { flex-shrink: 0; height: 44px; padding: 0 20px; border: 0; border-radius: 999px; background: #000; color: #fff; font-family: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
+.vl-prepay button:disabled { opacity: 0.5; cursor: wait; }
+.vl-primary { height: 52px; border: 0; border-radius: 14px; background: #000; color: #fff; font: 600 16px inherit; cursor: pointer; }
+.vl-cancel { border: 0; background: none; color: #c5221f; font: 600 15px inherit; padding: 10px; cursor: pointer; }
+.vl button:focus-visible, .vl a:focus-visible, .vl input:focus-visible { outline: 2px solid #276ef1; outline-offset: 2px; }
+
+@media (max-width: 768px) {
+    .vl { display: flex; flex-direction: column; }
+    .vl-mapwrap { position: relative; height: 40%; flex-shrink: 0; }
+    .vl-sheet { position: relative; inset: auto; width: 100%; flex: 1; min-height: 0; margin-top: -20px; z-index: 2; border-radius: 24px 24px 0 0; padding: 10px 16px calc(24px + env(safe-area-inset-bottom)); }
+    .vl-grab { display: block; width: 40px; height: 4px; margin: 0 auto; border-radius: 4px; background: #d4d4d4; }
+    .vl-title { font-size: 22px; }
+}
+@media (prefers-reduced-motion: reduce) { .vl-loading { animation: none; } }
+.vc-hero { text-align: center; }
+.vc-check { width: 48px; height: 48px; margin: 0 auto; display: grid; place-items: center; border-radius: 50%; background: #05944f; color: #fff; font-size: 26px; }
+.vc-fare { margin: 4px 0 8px; font-size: 48px; letter-spacing: -1.5px; }
+.vc-pill { padding: 6px 12px; border-radius: 999px; background: #f3f3f3; font-size: 13px; font-weight: 600; }
+.vc-stats { display: grid; grid-template-columns: repeat(3, 1fr); padding: 14px 0; border-radius: 16px; background: #f3f3f3; text-align: center; }
+.vc-stats b, .vc-stats span { display: block; }
+.vc-stats span { font-size: 12px; color: #5e5e5e; }
+.vc-center { margin: 16px 0 4px; text-align: center; }
+.vc-stars { display: flex; justify-content: center; gap: 6px; }
+.vc-stars button { width: 48px; height: 48px; padding: 0; border: 0; background: none; font-size: 40px; color: #ddd; cursor: pointer; }
+.vc-stars button.on { color: #000; }
+.vc-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 12px 0; }
+.vc-chips button { min-height: 40px; padding: 0 16px; border: 2px solid transparent; border-radius: 999px; background: #f3f3f3; color: #000; font: 500 14px "Figtree", sans-serif; cursor: pointer; }
+.vc-chips button.on { border-color: #000; background: #fff; }
+.vc-input { width: 100%; box-sizing: border-box; padding: 14px; border: 0; border-radius: 14px; background: #f3f3f3; font-family: inherit; font-size: 16px; resize: none; }
+.vc-label { margin: 16px 0 0; text-align: center; }
+.vc-toggle { width: 100%; display: flex; justify-content: space-between; padding: 12px 0 0; border: 0; border-top: 1px solid #eee; background: none; color: #000; font: 600 15px "Figtree", sans-serif; cursor: pointer; }
+.vc-receipt { margin-top: 10px; font-size: 14px; }
+.vc-receipt div { display: flex; justify-content: space-between; padding: 4px 0; }
+.vc-footer { position: sticky; bottom: -24px; display: flex; flex-direction: column; gap: 4px; margin: 0 -4px -24px; padding: 12px 4px 16px; background: #fff; }
+.vc-footer .vl-primary:disabled { background: #e2e2e2; color: #767676; cursor: not-allowed; }
+.vc-skip { padding: 10px; border: 0; background: none; color: #000; font: 600 15px "Figtree", sans-serif; cursor: pointer; }
+.vc button:focus-visible, .vc textarea:focus-visible { outline: 2px solid #276ef1; outline-offset: 2px; }
+
+@media (max-width: 768px) {
+    .vc .vl-mapwrap { height: 26%; }
+}

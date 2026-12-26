@@ -19,7 +19,7 @@ const TripCompletePage = () => {
   const [code, setCode] = useState(params.get('code') || '')
   const [sum, setSum] = useState(null)
   const [error, setError] = useState('')
-  const [stars, setStars] = useState(5)
+  const [stars, setStars] = useState(0)
   const [picked, setPicked] = useState([])
   const [note, setNote] = useState('')
   const [tip, setTip] = useState(null)
@@ -106,7 +106,12 @@ const TripCompletePage = () => {
         overlays.push(new g.Polyline({ path, map, strokeColor: '#5e6c7b', strokeOpacity: 1, strokeWeight: 5 }))
         const b = new g.LatLngBounds()
         path.forEach((p) => b.extend(p))
-        map.fitBounds(b, { top: 70, bottom: 120, left: 40, right: 40 })
+        map.fitBounds(
+          b,
+          window.innerWidth > 768
+            ? { top: 60, bottom: 60, left: 480, right: 60 }
+            : { top: 30, bottom: 40, left: 30, right: 30 }
+        )
       })
       .catch((e) => console.error('Route error:', e))
 
@@ -119,7 +124,7 @@ const TripCompletePage = () => {
   const toggleCompliment = (c) =>
     setPicked((p) => (p.includes(c) ? p.filter((x) => x !== c) : [...p, c]))
 
-  const tipAmount = customOpen ? Math.max(0, Number(customTip) || 0) : tip || 0
+  const tipAmount = customOpen ? Math.min(500, Math.max(0, Number(customTip) || 0)) : tip || 0
 
   const submit = async () => {
     setError('')
@@ -128,7 +133,7 @@ const TripCompletePage = () => {
       await apiPost('/api/rides/request/' + code + '/rate', {
         stars,
         comment: note,
-        compliments: picked,
+        compliments: stars >= 4 ? picked : [],
         tip: tipAmount,
       })
       setSubmitted(true)
@@ -156,167 +161,174 @@ const TripCompletePage = () => {
     )
   )
 
-  return (
-    <div>
+    return (
+    <div className="vl-page">
       <BookingPageHeader />
-      <div className="vt-layout vt-layout-complete">
-        <div className="vt-card vt-summary">
+      <main className="vl vc">
+        <div className="vl-mapwrap">
+          <div ref={mapDivRef} className="vl-map" />
+        </div>
+
+        <section className="vl-sheet">
+          <div className="vl-grab" />
           {!sum ? (
-            <div className="vt-loading">{error || 'Loading your trip…'}</div>
+            <>
+              <p className="vl-sub">{error || 'Loading your trip…'}</p>
+              {!error && <div className="vl-bar vl-loading" />}
+              {error && (
+                <button className="vl-primary" onClick={() => navigate(BOOKING_PATH, { replace: true })}>
+                  Back to home
+                </button>
+              )}
+            </>
           ) : (
             <>
-              <div className="vt-done-head">
-                <div className="vt-check">✓</div>
-                <div>
-                  <h1 className="vt-h1">Trip completed</h1>
-                  <p className="vt-sub">Hope you had a safe ride! Thank you for traveling with Vistaride.</p>
-                </div>
+              <header className="vc-hero">
+                <div className="vc-check">✓</div>
+                <p className="vl-sub">You’ve arrived at {short(trip.drop.address)}</p>
+                <h1 className="vc-fare">₹{trip.fare.toFixed(2)}</h1>
+                <span className="vc-pill">{trip.payment_method === 'online' ? 'Paid online' : 'Paid in cash'}</span>
+                {trip.tip > 0 && <span className="vl-small"> + ₹{trip.tip.toFixed(2)} tip</span>}
+              </header>
+
+              <div className="vc-stats">
+                <div><b>{trip.distance_km} km</b><span>Distance</span></div>
+                <div><b>{minutes} min</b><span>Duration</span></div>
+                <div><b>{clock(trip.completed_at)}</b><span>Dropoff</span></div>
               </div>
-              <hr className="vt-hr" />
-              <div className="vt-fare">₹{trip.fare.toFixed(2)}</div>
-              <span className="vt-badge">Paid via Cash</span>
-              {trip.tip > 0 && <p className="vt-muted">+ ₹{trip.tip.toFixed(2)} tip</p>}
-              <button className="vt-link" onClick={() => setReceipt((r) => !r)}>
-                View full receipt breakdown
-              </button>
-              {receipt && (
-                <div className="vt-receipt">
-                  <div><span>Base fare</span><span>₹{b.base.toFixed(2)}</span></div>
-                  <div><span>Distance &amp; time</span><span>₹{b.distance_time.toFixed(2)}</span></div>
-                  {b.surge > 0 && <div><span>Surge</span><span>₹{b.surge.toFixed(2)}</span></div>}
-                  {b.toll > 0 && <div><span>Toll</span><span>₹{b.toll.toFixed(2)}</span></div>}
-                  <div><span>Booking fee</span><span>₹{b.booking_fee.toFixed(2)}</span></div>
-                  <div><span>Taxes &amp; other fees</span><span>₹{b.taxes.toFixed(2)}</span></div>
-                  <div className="vt-receipt-total"><span>Total</span><span>₹{trip.fare.toFixed(2)}</span></div>
-                </div>
-              )}
-              {driver && (
-                <div className="vt-box vt-driver vt-driver-mini">
-                  {avatar}
-                  <div>
-                    <div className="vt-driver-name">
-                      {driver.name}
-                      {driver.rating != null && <> • {driver.rating.toFixed(2)} <span className="vt-star">★</span></>}
+
+              <div className="vl-card vc-rate">
+                {driver && (
+                  <div className="vl-driver">
+                    {driver.avatar_url ? (
+                      <img className="vl-avatar" src={driver.avatar_url} alt="" />
+                    ) : (
+                      <div className="vl-avatar">{(driver.name || 'D').charAt(0).toUpperCase()}</div>
+                    )}
+                    <div className="vl-grow">
+                      <b>{driver.name}</b>
+                      <span>{[driver.vehicle, driver.plate].filter(Boolean).join(', ')}</span>
                     </div>
-                    <div className="vt-driver-car">{[driver.vehicle, driver.plate].filter(Boolean).join(' • ')}</div>
                   </div>
-                </div>
-              )}
+                )}
+
+                {submitted ? (
+                  <p className="vc-center" role="status"><b>Thanks for your feedback</b></p>
+                ) : (
+                  <>
+                    <p className="vc-center"><b>How was your trip with {first}?</b></p>
+                    <div className="vc-stars">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          className={n <= stars ? 'on' : ''}
+                          onClick={() => setStars(n)}
+                          aria-label={n + ' star' + (n > 1 ? 's' : '')}
+                          aria-pressed={n === stars}
+                        >
+                          ★
+                        </button>
+                      ))}
+                    </div>
+                    <p className="vc-center vl-small">{stars ? LABELS[stars] : 'Tap a star to rate'}</p>
+
+                    {stars >= 4 && (
+                      <div className="vc-chips">
+                        {COMPLIMENTS.map((c) => (
+                          <button key={c} className={picked.includes(c) ? 'on' : ''} onClick={() => toggleCompliment(c)}>
+                            {c}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {stars > 0 && (
+                      <>
+                        <textarea
+                          className="vc-input"
+                          maxLength={500}
+                          rows={3}
+                          placeholder={stars >= 4 ? 'Add a note (optional)' : 'What went wrong? (optional)'}
+                          value={note}
+                          onChange={(e) => setNote(e.target.value)}
+                        />
+                        <p className="vc-label"><b>Add a tip</b> <span className="vl-small">100% goes to {first}</span></p>
+                        <div className="vc-chips">
+                          {TIPS.map((t) => (
+                            <button
+                              key={t}
+                              className={!customOpen && tip === t ? 'on' : ''}
+                              onClick={() => {
+                                setCustomOpen(false)
+                                setTip(tip === t ? null : t)
+                              }}
+                            >
+                              ₹{t}
+                            </button>
+                          ))}
+                          <button
+                            className={customOpen ? 'on' : ''}
+                            onClick={() => {
+                              setCustomOpen((o) => !o)
+                              setTip(null)
+                            }}
+                          >
+                            Other
+                          </button>
+                        </div>
+                        {customOpen && (
+                          <input
+                            className="vc-input"
+                            type="number"
+                            min="0"
+                            max="500"
+                            placeholder="Tip amount (max ₹500)"
+                            value={customTip}
+                            onChange={(e) => setCustomTip(e.target.value)}
+                          />
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="vl-card">
+                <div className="vl-stop">{trip.pickup.address}<div className="vl-small">{clock(trip.started_at)}</div></div>
+                <div className="vl-stop drop">{trip.drop.address}<div className="vl-small">{clock(trip.completed_at)}</div></div>
+                <button className="vc-toggle" onClick={() => setReceipt((r) => !r)} aria-expanded={receipt}>
+                  <span>{receipt ? 'Hide receipt' : 'View receipt'}</span>
+                  <span>{receipt ? '▲' : '▼'}</span>
+                </button>
+                {receipt && b && (
+                  <div className="vc-receipt">
+                    <div><span>Base fare</span><span>₹{b.base.toFixed(2)}</span></div>
+                    <div><span>Distance and time</span><span>₹{b.distance_time.toFixed(2)}</span></div>
+                    {b.surge > 0 && <div><span>Surge</span><span>₹{b.surge.toFixed(2)}</span></div>}
+                    {b.toll > 0 && <div><span>Toll</span><span>₹{b.toll.toFixed(2)}</span></div>}
+                    {b.waiting > 0 && <div><span>Waiting charge</span><span>₹{b.waiting.toFixed(2)}</span></div>}
+                    <div><span>Booking fee</span><span>₹{b.booking_fee.toFixed(2)}</span></div>
+                    <div><span>Taxes and other fees</span><span>₹{b.taxes.toFixed(2)}</span></div>
+                    <div><b>Total</b><b>₹{trip.fare.toFixed(2)}</b></div>
+                  </div>
+                )}
+              </div>
+
+              <div className="vc-footer">
+                {error && <div className="vt-error" role="alert">{error}</div>}
+                {!submitted && (
+                  <button className="vl-primary" onClick={submit} disabled={!stars || submitting}>
+                    {submitting ? 'Submitting…' : tipAmount > 0 ? `Submit rating and ₹${tipAmount} tip` : 'Submit rating'}
+                  </button>
+                )}
+                <button className="vc-skip" onClick={() => navigate(BOOKING_PATH, { replace: true })}>
+                  {submitted ? 'Back to home' : 'Skip for now'}
+                </button>
+              </div>
             </>
           )}
-        </div>
-
-        <div className="vt-card vt-rate">
-          {sum && (submitted ? (
-            <div className="vt-thanks">
-              <h2 className="vt-h2">Thanks for your feedback!</h2>
-              <p className="vt-sub">Your rating helps keep Vistaride safe and reliable for everyone.</p>
-              <button className="vt-btn-black" onClick={() => navigate(BOOKING_PATH, { replace: true })}>
-                Back to Home
-              </button>
-            </div>
-          ) : (
-            <>
-              <h2 className="vt-h2">How was your trip with {first}?</h2>
-              <div className="vt-stars" onMouseLeave={() => {}}>
-                {[1, 2, 3, 4, 5].map((n) => (
-                  <button
-                    key={n}
-                    className={'vt-starbtn' + (n <= stars ? ' on' : '')}
-                    onClick={() => setStars(n)}
-                    aria-label={n + ' star' + (n > 1 ? 's' : '')}
-                  >
-                    ★
-                  </button>
-                ))}
-              </div>
-              <div className="vt-muted vt-stars-label">{LABELS[stars]}</div>
-
-              <h3 className="vt-h3">Select compliments for {first}</h3>
-              <div className="vt-chips-row">
-                {COMPLIMENTS.map((c) => (
-                  <button
-                    key={c}
-                    className={'vt-pill' + (picked.includes(c) ? ' on' : '')}
-                    onClick={() => toggleCompliment(c)}
-                  >
-                    {picked.includes(c) && '✓ '}
-                    {c}
-                  </button>
-                ))}
-              </div>
-
-              <h3 className="vt-h3">Add a note for {first} (optional)</h3>
-              <textarea
-                className="vt-textarea"
-                maxLength={500}
-                placeholder="Smooth ride, very polite driver and clean car! Thank you!"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-              />
-
-              <h3 className="vt-h3">Add a tip for {first} (100% goes to driver)</h3>
-              <div className="vt-chips-row">
-                {TIPS.map((t) => (
-                  <button
-                    key={t}
-                    className={'vt-tip' + (!customOpen && tip === t ? ' on' : '')}
-                    onClick={() => {
-                      setCustomOpen(false)
-                      setTip(tip === t ? null : t)
-                    }}
-                  >
-                    ₹{t}
-                  </button>
-                ))}
-                <button
-                  className={'vt-tip' + (customOpen ? ' on' : '')}
-                  onClick={() => {
-                    setCustomOpen((o) => !o)
-                    setTip(null)
-                  }}
-                >
-                  Custom Tip
-                </button>
-              </div>
-              {customOpen && (
-                <input
-                  className="vt-custom-tip"
-                  type="number"
-                  min="0"
-                  max="500"
-                  placeholder="Enter amount (max ₹500)"
-                  value={customTip}
-                  onChange={(e) => setCustomTip(e.target.value)}
-                />
-              )}
-
-              {error && <div className="vt-error">{error}</div>}
-              <div className="vt-actions">
-                <button className="vt-btn-black" onClick={submit} disabled={submitting}>
-                  {submitting ? 'Submitting…' : 'Submit Rating & Tip'}
-                </button>
-                <button className="vt-btn-light" onClick={() => navigate(BOOKING_PATH, { replace: true })}>
-                  Done / Back to Home
-                </button>
-              </div>
-            </>
-          ))}
-        </div>
-
-        <div className="vt-map-wrap">
-          <div ref={mapDivRef} className="vt-map" />
-          {trip && (
-            <div className="vt-map-summary">
-              <b>Trip Completed • {trip.distance_km} km • {minutes} min</b>
-              <div className="vt-muted">
-                Pickup: {clock(trip.started_at)} | Dropoff: {clock(trip.completed_at)}
-              </div>
-              <div className="vt-muted">{short(trip.pickup.address)} → {short(trip.drop.address)}</div>
-            </div>
-          )}
-        </div>
-      </div>
+        </section>
+      </main>
     </div>
   )
 }

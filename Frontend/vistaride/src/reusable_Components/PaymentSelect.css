@@ -1,0 +1,99 @@
+.pm-trigger,
+.pm-menu {
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+    color: #000;
+}
+
+.pm-trigger {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 56px;
+    min-width: 160px;
+    padding: 0 14px;
+    background: #fff;
+    border: none;
+    border-radius: 10px;
+    font-size: 17px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.pm-trigger:hover { background: #f3f3f3; }
+.pm-trigger:disabled { opacity: 0.45; cursor: not-allowed; }
+.pm-chevron { margin-left: auto; transition: transform 0.18s ease; }
+.pm-trigger[aria-expanded="true"] .pm-chevron { transform: rotate(180deg); }
+
+.pm-trigger:focus-visible,
+.pm-option:focus-visible { outline: 2px solid #000; outline-offset: -2px; }
+
+.pm-backdrop { position: fixed; inset: 0; z-index: 1000; }
+
+.pm-menu {
+    position: fixed;
+    left: var(--pm-left);
+    bottom: var(--pm-bottom);
+    z-index: 1001;
+    width: 320px;
+    padding: 8px;
+    box-sizing: border-box;
+    background: #fff;
+    border-radius: 16px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.18), 0 0 0 1px #ececec;
+    animation: pm-up 0.18s ease-out;
+}
+
+.pm-title { padding: 10px 12px; font-size: 18px; font-weight: 700; }
+
+.pm-option {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    width: 100%;
+    padding: 14px 12px;
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    font-family: inherit;
+    color: #000;
+    text-align: left;
+    cursor: pointer;
+}
+
+.pm-option:hover { background: #f6f6f6; }
+.pm-text { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.pm-text strong { font-size: 16px; font-weight: 600; }
+.pm-text small { font-size: 13px; color: #5e5e5e; }
+
+.pm-radio {
+    width: 20px;
+    height: 20px;
+    box-sizing: border-box;
+    border: 2px solid #bbb;
+    border-radius: 50%;
+}
+
+.pm-option[aria-checked="true"] .pm-radio { border: 6px solid #000; }
+
+@keyframes pm-up {
+    from { opacity: 0; transform: translateY(8px); }
+}
+
+/* Phones: bottom sheet */
+@media (max-width: 768px) {
+    .pm-trigger { width: 100%; height: 44px; padding: 0 4px; }
+    .pm-backdrop { background: rgba(0, 0, 0, 0.4); }
+    .pm-menu {
+        left: 0;
+        right: 0;
+        bottom: 0;
+        width: auto;
+        padding: 12px 8px calc(16px + env(safe-area-inset-bottom, 0px));
+        border-radius: 20px 20px 0 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .pm-menu { animation: none; }
+}
