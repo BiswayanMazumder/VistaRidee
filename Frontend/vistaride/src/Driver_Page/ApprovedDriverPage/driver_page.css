@@ -1423,6 +1423,24 @@
     max-width: none;
   }
 }
+/* ===== Driver location ===== */
+.dov-loc { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 20px; margin-bottom: 20px; }
+.dov-loc-map { display: grid; place-items: center; min-height: 260px; border-radius: 8px; overflow: hidden; background: #eef0f0; color: #4b5563; }
+.dov-loc-map iframe { width: 100%; height: 100%; min-height: 260px; border: 0; }
+.dov-loc-side { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dov-loc-side h3, .dov-loc-side .dov-muted { margin: 0; }
+.dov-loc-banner { padding: 12px 14px; border-radius: 8px; font-size: 14px; line-height: 1.4; }
+.dov-loc-banner.ok { background: #e3f5e8; color: #14632f; }
+.dov-loc-banner.warn { background: #fdf1d4; color: #6f4705; }
+.dov-loc-banner.error { background: #fde8e8; color: #9b1c12; }
+.dov-loc-banner.idle { background: #f1f2f4; color: #374151; }
+.dov-loc-send { margin-top: auto; min-height: 56px; border: 0; border-radius: 12px; background: #000; color: #fff; font: inherit; font-size: 17px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 0 #6b7280; transition: transform .1s, box-shadow .1s; }
+.dov-loc-send:active:not(:disabled) { transform: translateY(4px); box-shadow: 0 0 0 #6b7280; }
+.dov-loc-send:focus-visible { outline: 3px solid #276ef1; outline-offset: 3px; }
+.dov-loc-send:disabled { background: #9ca3af; box-shadow: none; cursor: not-allowed; }
+@media (max-width: 800px) { .dov-loc { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: reduce) { .dov-loc-send { transition: none; } }
+
 /* ===== Cash out / bank modals ===== */
 .dov-modal-backdrop {
   position: fixed;

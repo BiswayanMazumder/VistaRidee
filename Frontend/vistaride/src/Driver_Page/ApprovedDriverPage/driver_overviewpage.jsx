@@ -6,6 +6,8 @@ import { apiRequest } from '../../Components/StateTransfer'
 import DriverTripFlow from './DriverTripFlow'
 import DriverDues from './DriverDues'
 import DriverPaymentBanner from './DriverPaymentBanner'
+import DriverLocationCard from '../../reusable_Components/DriverLocationCard'
+import { resetSync, shareLocation } from '../../reusable_Components/locationSync'
 
 const call = (path, options) => apiRequest(path, options)
 
@@ -324,28 +326,18 @@ const Driver_overviewpage = () => {
   const driverStatus = data ? data.driver.status : 'offline'
 
   useEffect(() => {
-    if (driverStatus === 'offline' || !navigator.geolocation) return undefined
+    if (driverStatus === 'offline') {
+      resetSync() // send a fresh location next time the driver goes online
+      return undefined
+    }
+    if (!navigator.geolocation) return undefined
 
     let stopped = false
 
     const sendHeartbeat = () => {
       navigator.geolocation.getCurrentPosition(
-        async (pos) => {
-          if (stopped) return
-          const { latitude, longitude, heading, speed } = pos.coords
-          try {
-            await call('/api/driver/heartbeat', {
-              method: 'POST',
-              body: {
-                lat: latitude,
-                lng: longitude,
-                heading: Number.isFinite(heading) ? heading : null,
-                speed: Number.isFinite(speed) ? speed : null,
-              },
-            })
-          } catch (e) {
-            console.warn('Heartbeat skipped:', e && e.message ? e.message : e)
-          }
+        (pos) => {
+          if (!stopped) shareLocation(pos.coords, { keepAlive: true })
         },
         (err) => console.warn('Heartbeat location error:', err.message),
         { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
@@ -747,6 +739,8 @@ const Driver_overviewpage = () => {
                   )}
                 </div>
               </section>
+
+              <DriverLocationCard online={data.driver.status !== 'offline'} />
 
               <section className="dov-grid">
                 <div className="dov-col">
