@@ -71,6 +71,28 @@ const approxMeters = (a, b) => {
   return Math.sqrt(dLat * dLat + dLng * dLng)
 }
 
+const getWinterCopy = (temp, code) => {
+  if (code === 45 || code === 48) {
+    return { text: 'Foggy roads ahead · Safe, steady rides ready', emoji: '🌫️' }
+  }
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) {
+    return { text: 'Winter showers · Stay dry with doorstep pickups', emoji: '☔' }
+  }
+  if (temp <= 10) {
+    return { text: 'Chilly out there · Bundle up in a warm cab', emoji: '🧣' }
+  }
+  if (temp <= 17) {
+    return { text: 'Stay warm, travel cozy on chilly days', emoji: '☕' }
+  }
+  if (temp <= 23) {
+    return { text: 'Cool winter breeze · Smooth rides ahead', emoji: '🌤️' }
+  }
+  if (temp <= 29) {
+    return { text: 'Pleasant winter day · Cruise comfortably', emoji: '☀️' }
+  }
+  return { text: 'Warm afternoon · Cool AC rides ready', emoji: '❄️' }
+}
+
 let mapsPromise = null
 let overlayClasses = null
 
@@ -239,6 +261,158 @@ const getOverlayClasses = () => {
 const formatTime = (date) =>
   date.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true })
 
+const SnowflakeIcon = ({ size = 14, className = '' }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    aria-hidden="true"
+  >
+    <path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07" />
+    <path d="M12 5l-2-2m2 2l2-2M12 19l-2 2m2-2l2 2M5 12l-2-2m2 2l-2 2M19 12l2-2m-2 2l2 2" />
+  </svg>
+)
+
+const SnowDriftCap = ({ variant = 'panel' }) => (
+  <svg
+    className={variant === 'button' ? 'vr-snow-cap vr-snow-cap-btn' : 'vr-snow-cap vr-snow-cap-panel'}
+    viewBox="0 0 360 22"
+    preserveAspectRatio="none"
+    aria-hidden="true"
+  >
+    <path
+      d="M0,14 C32,20 64,6 104,13 C142,19 178,4 222,12 C264,19 310,6 360,13 L360,0 L0,0 Z"
+      fill="url(#vrSnowGrad)"
+    />
+    <defs>
+      <linearGradient id="vrSnowGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stopColor="#ffffff" />
+        <stop offset="65%" stopColor="#f0f8ff" />
+        <stop offset="100%" stopColor="#dbeeff" stopOpacity="0.95" />
+      </linearGradient>
+    </defs>
+  </svg>
+)
+
+const WinterSnowfall = ({ active, burstSignal }) => {
+  const canvasRef = useRef(null)
+  const windRef = useRef(0)
+  const targetWindRef = useRef(0)
+  const burstsRef = useRef([])
+
+  useEffect(() => {
+    if (!burstSignal || !active) return
+    const { x, y } = burstSignal
+    for (let i = 0; i < 14; i += 1) {
+      const angle = (Math.PI * 2 * i) / 14 + Math.random() * 0.4
+      const speed = 1.2 + Math.random() * 2.4
+      burstsRef.current.push({
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 0.8,
+        r: 1.5 + Math.random() * 2.2,
+        alpha: 0.95,
+      })
+    }
+  }, [burstSignal, active])
+
+  useEffect(() => {
+    if (!active) return undefined
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined
+    const canvas = canvasRef.current
+    if (!canvas) return undefined
+    const ctx = canvas.getContext('2d')
+    let rafId = null
+    let width = (canvas.width = window.innerWidth)
+    let height = (canvas.height = window.innerHeight)
+
+    const count = Math.min(55, Math.max(26, Math.floor(width / 28)))
+    const flakes = Array.from({ length: count }, () => ({
+      x: Math.random() * width,
+      y: Math.random() * height,
+      r: 1.2 + Math.random() * 2.4,
+      vy: 0.45 + Math.random() * 0.85,
+      sway: Math.random() * Math.PI * 2,
+      swaySpeed: 0.008 + Math.random() * 0.015,
+      alpha: 0.35 + Math.random() * 0.5,
+    }))
+
+    const onResize = () => {
+      width = canvas.width = window.innerWidth
+      height = canvas.height = window.innerHeight
+    }
+
+    const onMouseMove = (e) => {
+      const norm = (e.clientX / Math.max(width, 1)) - 0.5
+      targetWindRef.current = norm * 1.4
+    }
+
+    window.addEventListener('resize', onResize)
+    window.addEventListener('mousemove', onMouseMove, { passive: true })
+
+    const render = () => {
+      ctx.clearRect(0, 0, width, height)
+      windRef.current += (targetWindRef.current - windRef.current) * 0.04
+
+      for (let i = 0; i < flakes.length; i += 1) {
+        const f = flakes[i]
+        f.sway += f.swaySpeed
+        f.x += Math.sin(f.sway) * 0.45 + windRef.current
+        f.y += f.vy
+
+        if (f.y > height + 6) {
+          f.y = -6
+          f.x = Math.random() * width
+        }
+        if (f.x > width + 6) f.x = -6
+        if (f.x < -6) f.x = width + 6
+
+        ctx.beginPath()
+        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2)
+        ctx.fillStyle = `rgba(186, 224, 255, ${f.alpha})`
+        ctx.fill()
+      }
+
+      const bursts = burstsRef.current
+      for (let i = bursts.length - 1; i >= 0; i -= 1) {
+        const b = bursts[i]
+        b.x += b.vx
+        b.y += b.vy
+        b.vy += 0.06
+        b.alpha -= 0.028
+        if (b.alpha <= 0) {
+          bursts.splice(i, 1)
+          continue
+        }
+        ctx.beginPath()
+        ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2)
+        ctx.fillStyle = `rgba(224, 242, 254, ${b.alpha})`
+        ctx.fill()
+      }
+
+      rafId = requestAnimationFrame(render)
+    }
+
+    rafId = requestAnimationFrame(render)
+
+    return () => {
+      cancelAnimationFrame(rafId)
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('mousemove', onMouseMove)
+    }
+  }, [active])
+
+  if (!active) return null
+  return <canvas ref={canvasRef} className="vr-snow-canvas" aria-hidden="true" />
+}
+
 const PlaceInput = ({ value, onChange, onSelect, placeholder, iconClass, bias }) => {
   const [suggestions, setSuggestions] = useState([])
   const [open, setOpen] = useState(false)
@@ -402,8 +576,8 @@ const BookingPage = () => {
   const [userLoc, setUserLoc] = useState(null)
   const [profile, setProfile] = useState(null)
   const [rideTypes, setRideTypes] = useState([])
-    const [noCars, setNoCars] = useState(false)
-      const [tripCode, setTripCode] = useState(null)
+  const [noCars, setNoCars] = useState(false)
+  const [tripCode, setTripCode] = useState(null)
   const [matched, setMatched] = useState(null)
   const [requestError, setRequestError] = useState('')
   const [payMethod, setPayMethod] = useState('cash')
@@ -415,9 +589,24 @@ const BookingPage = () => {
   const selectedIdRef = useRef(null)
   const requestedRef = useRef(false)
 
+  const [winterMode, setWinterMode] = useState(true)
+  const [snowBurst, setSnowBurst] = useState(null)
+  const [weather, setWeather] = useState({ temp: null, code: null, city: '' })
+
+  const triggerSnowBurst = (e) => {
+    if (!winterMode) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    setSnowBurst({
+      x: e.clientX || rect.left + rect.width / 2,
+      y: e.clientY || rect.top + rect.height / 2,
+      id: Date.now(),
+    })
+  }
+
   const hasRides = rides.length > 0
   const center = pickup ? { lat: pickup.lat, lng: pickup.lng } : userLoc
   const centerKey = center ? center.lat.toFixed(3) + ':' + center.lng.toFixed(3) : ''
+  const weatherKey = center ? center.lat.toFixed(2) + ':' + center.lng.toFixed(2) : ''
 
   useEffect(() => {
     centerRef.current = center
@@ -426,6 +615,53 @@ const BookingPage = () => {
     selectedIdRef.current = selectedId
     requestedRef.current = requested
   })
+
+  useEffect(() => {
+    if (profile !== 'rider' || !weatherKey) return undefined
+    const c = centerRef.current
+    if (!c) return undefined
+    const controller = new AbortController()
+    let cancelled = false
+
+    fetch(
+      `https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lng}¤t=temperature_2m,weather_code`,
+      { signal: controller.signal }
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !data.current) return
+        setWeather((prev) => ({
+          ...prev,
+          temp: data.current.temperature_2m,
+          code: data.current.weather_code,
+        }))
+      })
+      .catch(() => {})
+
+    if (mapReady && window.google && window.google.maps && window.google.maps.Geocoder) {
+      const geocoder = new window.google.maps.Geocoder()
+      geocoder
+        .geocode({ location: c })
+        .then(({ results }) => {
+          if (cancelled || !results || !results.length) return
+          const comps = results[0].address_components || []
+          const cityComp =
+            comps.find((x) => x.types.includes('locality')) ||
+            comps.find((x) => x.types.includes('sublocality_level_1')) ||
+            comps.find((x) => x.types.includes('administrative_area_level_2'))
+          if (cityComp && cityComp.long_name) {
+            setWeather((prev) => ({ ...prev, city: cityComp.long_name }))
+          }
+        })
+        .catch(() => {})
+    }
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [profile, weatherKey, mapReady])
+
   useEffect(() => {
     if (!getSession()) {
       setProfile('none')
@@ -447,7 +683,7 @@ const BookingPage = () => {
     try {
       const s = JSON.parse(sessionStorage.getItem(SNAPSHOT_KEY))
       if (!s) return
-      firstFixRef.current = false // stop GPS from moving the map off the route
+      firstFixRef.current = false
       pathRef.current = s.path
       setPickup(s.pickup)
       setDrop(s.drop)
@@ -482,7 +718,7 @@ const BookingPage = () => {
     return () => {
       cancelled = true
     }
-  }, [profile, navigate])
+  }, [profile, navigate, restoreBooking])
 
   useEffect(() => {
     document.title = 'Request a ride with Vistaride'
@@ -502,7 +738,7 @@ const BookingPage = () => {
       return
     }
     requestedRef.current = true
-    setRequested(true) // same screen as cash, straight away
+    setRequested(true)
 
     const stopSearching = (message) => {
       requestedRef.current = false
@@ -520,7 +756,6 @@ const BookingPage = () => {
       .catch((e) => stopSearching(e.message || 'Could not confirm the payment. If money was deducted, it will be refunded.'))
   }, [profile, navigate, restoreBooking])
 
-  // Browser "Back" from Stripe can restore a frozen page
   useEffect(() => {
     const onShow = (e) => {
       if (e.persisted) window.location.reload()
@@ -828,6 +1063,7 @@ const BookingPage = () => {
       clearTimeout(timer)
     }
   }, [tripCode, matched, navigate])
+
   useEffect(() => {
     if (profile !== 'rider' || !mapReady || !centerKey || (hasRides && !driverType)) {
       clearDrivers()
@@ -961,7 +1197,8 @@ const BookingPage = () => {
     pendingBoundsRef.current = bounds
   }
 
-  const handleSearch = async () => {
+  const handleSearch = async (e) => {
+    if (e) triggerSnowBurst(e)
     if (requestedRef.current) return
     setError('')
     setPayNote('')
@@ -1056,11 +1293,10 @@ const BookingPage = () => {
     return () => clearTimeout(t)
   }, [route, mapReady])
 
-  // redraw the route after returning from Stripe or refreshing
   useEffect(() => {
     if (!mapReady || !route || !pickup || !drop || !pathRef.current || polylineRef.current) return
     drawRoute(pathRef.current, pickup, drop)
-  }, [mapReady, route]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mapReady, route])
 
   useEffect(() => {
     if (!requested || !mapReady || !pickup) return undefined
@@ -1087,7 +1323,6 @@ const BookingPage = () => {
       clearTimeout(start)
       clearInterval(interval)
       if (circle) circle.setMap(null)
-      // zoom back out to the whole route
       if (pathRef.current && polylineRef.current) {
         const bounds = new g.LatLngBounds()
         pathRef.current.forEach((p) => bounds.extend(p))
@@ -1099,6 +1334,11 @@ const BookingPage = () => {
   const selected = rides.find((r) => r.id === selectedId)
   const visibleRides = showAll ? rides : rides.filter((r) => r.available)
   const hiddenCount = rides.filter((r) => !r.available).length
+
+  const winterCopy = weather.temp != null ? getWinterCopy(weather.temp, weather.code) : null
+  const bannerLabel = winterCopy
+    ? `${weather.city ? weather.city + ' · ' : 'Vistaride Winter · '}${winterCopy.text} · ${Math.round(weather.temp)}°C ${winterCopy.emoji}`
+    : 'Vistaride Winter Season · Stay warm, travel cozy'
 
   if (profile === null) {
     return (
@@ -1181,7 +1421,8 @@ const BookingPage = () => {
 
   return profile === 'rider' ? (
     <>
-      <div className="vr-page">
+      <div className={'vr-page' + (winterMode ? ' vr-winter-active' : '')}>
+        <WinterSnowfall active={winterMode} burstSignal={snowBurst} />
         <BookingPageHeader />
         {!hasRides && (payNote || requested) && (
           <div className="vr-paynote" role="status">
@@ -1190,7 +1431,20 @@ const BookingPage = () => {
           </div>
         )}
         <div className={hasRides ? 'vr-layout vr-layout-three' : 'vr-layout vr-layout-two'}>
-          <div className={'vr-panel' + (requested ? ' vr-locked' : '')}>
+          <div className={'vr-panel' + (requested ? ' vr-locked' : '') + (winterMode ? ' vr-panel-winter' : '')}>
+            {winterMode && (
+              <>
+                <SnowDriftCap variant="panel" />
+                <button
+                  type="button"
+                  className="vr-panel-flake"
+                  onClick={triggerSnowBurst}
+                  aria-label="Winter sparkle"
+                >
+                  <SnowflakeIcon size={16} />
+                </button>
+              </>
+            )}
             <div className="vr-mobile-top">
               <button onClick={() => window.history.back()} aria-label="Back">
                 <BackArrow />
@@ -1223,8 +1477,19 @@ const BookingPage = () => {
             />
             {mapError && <div className="vr-error">{mapError}</div>}
             {error && <div className="vr-error">{error}</div>}
-            <button className="vr-search" onClick={handleSearch} disabled={loading}>
-              {loading ? 'Searching...' : 'Search'}
+            <button
+              className={'vr-search' + (winterMode ? ' vr-search-winter' : '')}
+              onClick={handleSearch}
+              disabled={loading}
+            >
+              {winterMode && (
+                <>
+                  <SnowDriftCap variant="button" />
+                  <SnowflakeIcon size={12} className="vr-btn-flake vr-btn-flake-left" />
+                  <SnowflakeIcon size={10} className="vr-btn-flake vr-btn-flake-right" />
+                </>
+              )}
+              <span>{loading ? 'Searching...' : 'Search'}</span>
             </button>
           </div>
 
@@ -1255,7 +1520,7 @@ const BookingPage = () => {
                   {rides.some((r) => r.available) ? ' Choose another ride type to continue.' : ' Please try again in a moment.'}
                 </div>
               )}
-                            {requestError && (
+              {requestError && (
                 <div className="vr-nocars" role="alert">{requestError}</div>
               )}
               {payNote && <div className="vr-nocars" role="alert">{payNote}</div>}
@@ -1316,7 +1581,7 @@ const BookingPage = () => {
                   </button>
                 )}
               </div>
-                            {matched && (
+              {matched && (
                 <div className="vr-matched">
                   <strong>{matched.name || 'Your driver'}</strong>
                   {matched.rating != null && ' · ★ ' + matched.rating.toFixed(1)}
@@ -1355,7 +1620,20 @@ const BookingPage = () => {
           )}
 
           <div className="vr-map-wrap">
-            <div ref={mapDivRef} className="vr-map" />
+            <div ref={mapDivRef} className={'vr-map' + (winterMode ? ' vr-map-winter' : '')} />
+            <button
+              type="button"
+              className={'vr-winter-banner' + (winterMode ? ' vr-winter-banner-on' : '')}
+              onClick={(e) => {
+                triggerSnowBurst(e)
+                // setWinterMode((v) => !v)
+              }}
+              title={winterMode ? 'Click to pause winter effects' : 'Click to enable winter effects'}
+              aria-pressed={winterMode}
+            >
+              <SnowflakeIcon size={14} className="vr-banner-flake" />
+              <span className="vr-banner-text">{bannerLabel}</span>
+            </button>
             <button className="vr-map-back" onClick={backFromRides} aria-label="Back">
               <BackArrow />
             </button>
