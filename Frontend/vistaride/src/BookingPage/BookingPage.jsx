@@ -6,6 +6,7 @@ import { useNavigate } from 'react-router-dom'
 import Driver_OBD_Page from '../Driver_Page/Driver_OBD_Page'
 import PaymentSelect from '../reusable_Components/PaymentSelect'
 import FindingDriver from '../reusable_Components/FindingDriver'
+import { AUTO_ICON, createMover } from './vehicleMotion'
 
 const API_KEY = process.env.REACT_APP_GOOGLE_MAPS_API_KEY
 
@@ -30,6 +31,7 @@ const DRIVER_ICONS = {
   suv: CDN + 'mapIconsStandard/car_general_suv_2d.png',
   go: CDN + 'mapIconsStandard/car_go_2d.png',
   moto: CDN + 'mapIconsStandard/car_moto_2d.png',
+  auto: AUTO_ICON,
 }
 
 const RIDE_ICON_MAP = {
@@ -37,9 +39,9 @@ const RIDE_ICON_MAP = {
   premier: 'sedan',
   xl: 'suv',
   go_priority: 'go',
-  auto: 'go',
+  auto: 'auto',
   non_ac_saver: 'hatch',
-  parcel_mini_3w: 'go',
+  parcel_mini_3w: 'auto',
   bike: 'moto',
   parcel_bike: 'moto',
   parcel_scooter: 'moto',
@@ -47,17 +49,7 @@ const RIDE_ICON_MAP = {
 
 const iconKeyFor = (type) => RIDE_ICON_MAP[type] || 'hatch'
 
-const bearing = (a, b) => {
-  const rad = Math.PI / 180
-  const dLng = (b.lng - a.lng) * rad
-  const y = Math.sin(dLng) * Math.cos(b.lat * rad)
-  const x =
-    Math.cos(a.lat * rad) * Math.sin(b.lat * rad) -
-    Math.sin(a.lat * rad) * Math.cos(b.lat * rad) * Math.cos(dLng)
-  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360
-}
 
-const hasMoved = (a, b) => Math.abs(a.lat - b.lat) > 0.000005 || Math.abs(a.lng - b.lng) > 0.000005
 
 const hashHeading = (id) => {
   let h = 0
@@ -172,7 +164,12 @@ const getOverlayClasses = () => {
       this.div.style.height = size + 'px'
       this.div.style.marginLeft = -size / 2 + 'px'
       this.div.style.marginTop = -size / 2 + 'px'
+      this.div.style.position = 'absolute'
+      this.div.style.transition = 'none'
       this.img = document.createElement('img')
+      this.img.style.width = '100%'
+      this.img.style.height = '100%'
+      this.img.style.objectFit = 'contain'
       this.img.src = DRIVER_ICONS[key]
       this.img.alt = ''
       this.img.draggable = false
@@ -881,6 +878,7 @@ const BookingPage = () => {
   const clearDrivers = useCallback(() => {
     driverOverlaysRef.current.forEach((o) => o.setMap(null))
     driverOverlaysRef.current.clear()
+    driverPosRef.current.forEach((m) => m.stop())
     driverPosRef.current.clear()
   }, [])
 
@@ -888,31 +886,30 @@ const BookingPage = () => {
     if (!mapRef.current || !window.google) return
     const { DriverOverlay } = getOverlayClasses()
     const overlays = driverOverlaysRef.current
-    const last = driverPosRef.current
+    const movers = driverPosRef.current
     const seen = new Set()
 
     list.forEach((d) => {
       seen.add(d.id)
       const pos = { lat: d.lat, lng: d.lng }
-      const prev = last.get(d.id)
-      let heading = prev ? prev.heading : hashHeading(d.id)
-      if (prev && hasMoved(prev, pos)) heading = bearing(prev, pos)
-      last.set(d.id, { lat: pos.lat, lng: pos.lng, heading })
-      const existing = overlays.get(d.id)
-      if (existing) {
-        existing.update(pos, heading)
-      } else {
-        const overlay = new DriverOverlay(pos, d.type, heading)
-        overlay.setMap(mapRef.current)
-        overlays.set(d.id, overlay)
+      const mover = movers.get(d.id)
+      if (mover) {
+        mover.moveTo(pos)
+        return
       }
+      const heading = hashHeading(d.id)
+      const overlay = new DriverOverlay(pos, d.type, heading)
+      overlay.setMap(mapRef.current)
+      overlays.set(d.id, overlay)
+      movers.set(d.id, createMover(pos, heading, (p, h) => overlay.update(p, h)))
     })
 
     overlays.forEach((overlay, id) => {
       if (!seen.has(id)) {
+        movers.get(id)?.stop()
+        movers.delete(id)
         overlay.setMap(null)
         overlays.delete(id)
-        last.delete(id)
       }
     })
   }, [])
@@ -1652,5 +1649,5 @@ const BookingPage = () => {
   )
 }
 
-export { loadMaps }
+export { loadMaps, getOverlayClasses }
 export default BookingPage

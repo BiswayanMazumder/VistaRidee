@@ -3,13 +3,14 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import './TripPages.css'
 import BookingPageHeader from './BookingPageHeader'
 import { apiGet, apiPost } from '../Components/StateTransfer'
-import { loadMaps } from './BookingPage'
+import { getOverlayClasses, loadMaps } from './BookingPage'
 import TripChat from '../reusable_Components/TripChat'
+import { createMover } from './vehicleMotion'
 
 const BOOKING_PATH = '/go/home'
 const POLL_MS = 3000
 const ROUTE_REFRESH_MS = 15000
-const CAR_ICON = 'https://d1a3f4spazzrp4.cloudfront.net/car-types/mapIconsStandard/car_general_hatch_2d.png'
+
 const short = (a) => (a || '').split(',')[0].trim()
 
 const TripLivePage = () => {
@@ -29,6 +30,7 @@ const TripLivePage = () => {
   const mapDivRef = useRef(null)
   const mapRef = useRef(null)
   const driverMarkerRef = useRef(null)
+  const driverMoverRef = useRef(null)
   const pickupMarkerRef = useRef(null)
   const dropMarkerRef = useRef(null)
   const liveLineRef = useRef(null)
@@ -222,15 +224,18 @@ const TripLivePage = () => {
     if (dLat != null && dLng != null) {
       const pos = { lat: dLat, lng: dLng }
       if (!driverMarkerRef.current) {
-        driverMarkerRef.current = new g.Marker({
-          position: pos,
-          map,
-          zIndex: 50,
-          icon: { url: CAR_ICON, scaledSize: new g.Size(40, 40), anchor: new g.Point(20, 20) },
-        })
+        const { DriverOverlay } = getOverlayClasses()
+        const overlay = new DriverOverlay(pos, driver.type, 0)
+        overlay.setMap(map)
+        driverMarkerRef.current = overlay
+        driverMoverRef.current = createMover(pos, 0, (p, h) => overlay.update(p, h))
       } else {
-        driverMarkerRef.current.setPosition(pos)
+        driverMoverRef.current.moveTo(pos)
       }
+    } else if (driverMarkerRef.current) {
+      driverMoverRef.current.stop()
+      driverMarkerRef.current.setMap(null)
+      driverMarkerRef.current = null
     }
 
     const setLine = (ref, path, color, dotted) => {
@@ -304,6 +309,7 @@ const TripLivePage = () => {
 
   useEffect(() => {
     return () => {
+      driverMoverRef.current?.stop()
       ;[driverMarkerRef, pickupMarkerRef, dropMarkerRef, liveLineRef, tripLineRef].forEach((r) => {
         if (r.current) r.current.setMap(null)
       })
@@ -482,6 +488,9 @@ const TripLivePage = () => {
                         {driver.trips > 0 && ` (${driver.trips}+ trips)`}
                       </span>
                     </div>
+                    {driver.image && (
+                      <img src={driver.image} alt="" style={{ width: 72, height: 48, objectFit: 'contain' }} />
+                    )}
                     <div className="vl-car">
                       <b>{driver.plate}</b>
                       <span>{driver.vehicle}</span>

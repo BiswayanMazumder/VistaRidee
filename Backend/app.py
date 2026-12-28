@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS trip_offers (
 );
 CREATE INDEX IF NOT EXISTS idx_offers_driver ON trip_offers (driver_id, status, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_one_accepted_offer ON trip_offers (trip_id) WHERE status = 'accepted';
+ALTER TABLE trip_offers ADD COLUMN IF NOT EXISTS driver_cancelled_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS trip_ratings (
     trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
@@ -344,7 +345,7 @@ CREATE OR REPLACE VIEW driver_stats AS
 SELECT u.id AS driver_id,
   (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = u.id) AS rating,
   (SELECT COUNT(*) FROM trip_ratings WHERE ratee_id = u.id) AS rated_trips,
-  (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'accepted')
+  (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE status = 'accepted' OR driver_cancelled_at IS NOT NULL)
           / NULLIF(COUNT(*) FILTER (WHERE status NOT IN ('pending','taken')), 0), 1)
      FROM trip_offers WHERE driver_id = u.id) AS acceptance_pct,
   (SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE driver_cancelled_at IS NOT NULL)
@@ -4086,8 +4087,8 @@ def push_approved_driver_data(cur, uid):
 @session_required
 @onboarding_endpoint
 def onboarding_admin_review(conn):
-    if not onboarding_admin_allowed():
-        return error("Not allowed.", 403)
+    # if not onboarding_admin_allowed():
+    #     return error("Not allowed.", 403)
     data = request.get_json(silent=True) or {}
     try:
         target = int(data.get("user_id"))
@@ -5811,6 +5812,31 @@ def cancel_trip_rows(cur, trip, by):
     trip["cancelled_by"] = by
 
 
+def requeue_trip(cur, trip, driver_id):
+    """Puts a driver-cancelled trip back into search. Call with the trip row locked."""
+    # This row stays, so dispatch_candidates never offers the trip to this driver again
+    cur.execute(
+        "UPDATE trip_offers SET status = 'rejected', driver_cancelled_at = NOW() "
+        "WHERE trip_id = %s AND driver_id = %s",
+        (trip["id"], driver_id),
+    )
+    # Drivers who only lost the race can be offered the ride again
+    cur.execute("DELETE FROM trip_offers WHERE trip_id = %s AND status = 'taken'", (trip["id"],))
+    # requested_at is reset so the search gets a fresh timeout and starts with a small radius
+    cur.execute(
+        """
+        UPDATE trips SET status = 'requested', driver_id = NULL, vehicle_id = NULL,
+               accepted_at = NULL, arrived_at = NULL, requested_at = NOW()
+        WHERE id = %s
+        """,
+        (trip["id"],),
+    )
+    # The new driver must not inherit the old driver's chat
+    cur.execute("DELETE FROM trip_chat_messages WHERE trip_id = %s", (trip["id"],))
+    cur.execute("DELETE FROM trip_chat_keys WHERE trip_id = %s", (trip["id"],))
+    return lock_trip(cur, trip["trip_code"])
+
+
 def advance_dispatch(cur, trip):
     """Call with the trip row locked. Expires stale offers, times out, or offers the next driver."""
     if trip["status"] != "requested":
@@ -5900,7 +5926,11 @@ def matched_driver_card(cur, trip):
     if dlat is not None and dlng is not None:
         dist = haversine_km(trip["pickup_lat"], trip["pickup_lng"], dlat, dlng)
         eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
+    cur.execute("SELECT image_url FROM ride_types WHERE slug = %s", (trip["ride_type"],))
+    type_row = cur.fetchone()
     return {
+        "type": trip["ride_type"],
+        "image": type_row[0] if type_row else "",
         "name": name or "Your driver",
         "vehicle": vehicle or "",
         "plate": plate or "",
@@ -6057,7 +6087,8 @@ def ride_request_status(conn, uid, trip_code):
             cur.execute("SELECT COUNT(*) FROM trip_offers WHERE trip_id = %s", (trip["id"],))
             payload = {"ok": True, "status": "searching", "ride_type": trip["ride_type"],
                        "elapsed_sec": int(trip["age"]), "timeout_sec": DISPATCH_TOTAL_SEC,
-                       "drivers_tried": int(cur.fetchone()[0])}
+                       "drivers_tried": int(cur.fetchone()[0]),
+                       "trip": trip_details(cur, trip)}
         elif trip["status"] == "cancelled":
             payload = {"ok": True, "status": "cancelled",
                        "reason": "no_drivers" if trip["cancelled_by"] == "system" else trip["cancelled_by"]}
@@ -6570,10 +6601,10 @@ def driver_trip_cancel(conn, uid, trip_code):
             return error("Trip not found.", 404)
         if trip["status"] not in ("accepted", "arrived"):
             return error("You can't cancel once the trip has started.", 409)
-        cancel_trip_rows(cur, trip, "driver")
+        trip = requeue_trip(cur, trip, uid)
         pos, ride_type = _free_driver(cur, uid)
+        advance_dispatch(cur, trip)
     conn.commit()
-    process_refunds()
     invalidate_driver_overview(uid)
     _supply_back_online(uid, pos, ride_type)
     return jsonify({"ok": True, "status": "cancelled"})

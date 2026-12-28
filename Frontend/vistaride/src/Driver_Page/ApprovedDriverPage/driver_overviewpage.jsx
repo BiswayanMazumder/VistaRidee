@@ -11,62 +11,60 @@ import { resetSync, shareLocation } from '../../reusable_Components/locationSync
 
 const call = (path, options) => apiRequest(path, options)
 
-/* ================= A. TRIP RINGTONE (NEW) ================= */
-
-// !!! EDIT THIS: CSS selector of the trip-offer popup rendered by DriverTripFlow !!!
-// Example: '.dtf-offer'  (find it with right-click > Inspect while an offer is showing)
-const OFFER_SELECTOR =
-  '[data-trip-offer], [class*="trip-offer"], [class*="offer-card"], [class*="incoming"]'
-
 const SOUND_URL =
   'https://bvwmneprvqi5ertr.public.blob.vercel-storage.com/Amazon%20oncall%20paging%20sound%20-%20%E2%80%9CCrazy%E2%80%9D%20%F0%9F%98%A2.mp3'
+const OFFER_POLL_MS = 1000
 
 let ringAudio = null
 let ringUnlocked = false
-let ringing = false
+let ringWanted = false
 
 const getRingAudio = () => {
   if (!ringAudio && typeof Audio !== 'undefined') {
     ringAudio = new Audio(SOUND_URL)
-    ringAudio.loop = true // keeps ringing until stopped
+    ringAudio.loop = true
     ringAudio.preload = 'auto'
   }
   return ringAudio
 }
 
-// Must be called from a real tap/click so the browser allows sound later
+// Call from a tap or click so the browser allows sound later
 const unlockTripRingtone = () => {
   const a = getRingAudio()
-  if (!a || ringUnlocked) return
+  if (!a) return
+  if (ringWanted) {
+    a.muted = false
+    a.play().catch(() => {})
+    return
+  }
+  if (ringUnlocked) return
   a.muted = true
-  const p = a.play()
-  if (p && p.then) {
-    p.then(() => {
+  a.play()
+    .then(() => {
       ringUnlocked = true
-      if (!ringing) {
+      if (!ringWanted) {
         a.pause()
         a.currentTime = 0
       }
       a.muted = false
-    }).catch(() => {
+    })
+    .catch(() => {
       a.muted = false
     })
-  }
 }
 
 const startTripRingtone = () => {
-  if (ringing) return
   const a = getRingAudio()
-  if (!a) return
-  ringing = true
+  if (!a) return Promise.resolve()
+  ringWanted = true
   a.muted = false
+  if (!a.paused) return Promise.resolve()
   a.currentTime = 0
-  const p = a.play()
-  if (p && p.catch) p.catch(() => {})
+  return a.play()
 }
 
 const stopTripRingtone = () => {
-  ringing = false
+  ringWanted = false
   if (!ringAudio) return
   ringAudio.pause()
   ringAudio.currentTime = 0
@@ -285,6 +283,7 @@ const Driver_overviewpage = () => {
   const [cashing, setCashing] = useState(false)
   const [toast, setToast] = useState('')
   const [dismissed, setDismissed] = useState(false)
+  const [soundBlocked, setSoundBlocked] = useState(false)
   const alive = useRef(true)
   // cash out + bank modal
   const [cashModal, setCashModal] = useState(null) // null | 'confirm' | 'bank'
@@ -353,40 +352,47 @@ const Driver_overviewpage = () => {
     }
   }, [driverStatus])
 
-  /* ================= B. RING WHILE TRIP OFFER IS ON SCREEN (NEW) ================= */
   useEffect(() => {
-    // Fallback unlock: first tap anywhere (covers page reload while already online)
-    const unlock = () => unlockTripRingtone()
-    document.addEventListener('pointerdown', unlock, { once: true })
+    getRingAudio() // start downloading the sound before the first offer
+    const unlock = () => {
+      unlockTripRingtone()
+      setSoundBlocked(false)
+    }
+    document.addEventListener('pointerdown', unlock)
 
-    if (driverStatus === 'offline') {
-      stopTripRingtone()
-      return () => document.removeEventListener('pointerdown', unlock)
+    let stopped = false
+    let timer = null
+
+    const check = async () => {
+      try {
+        const res = await call('/api/driver/offers')
+        if (stopped) return
+        if (res?.offers?.length) {
+          startTripRingtone()
+            .then(() => setSoundBlocked(false))
+            .catch((e) => {
+              if (e.name === 'NotAllowedError') setSoundBlocked(true)
+            })
+        } else {
+          stopTripRingtone()
+          setSoundBlocked(false)
+        }
+      } catch (e) {
+        if (!stopped) stopTripRingtone()
+      }
+      if (!stopped) timer = setTimeout(check, OFFER_POLL_MS)
     }
 
-    // Ring while the offer popup exists in the page, stop when it is gone
-    // (accepted, rejected, auto-rejected/timed out all remove it)
-    const check = () => {
-      if (document.querySelector(OFFER_SELECTOR)) startTripRingtone()
-      else stopTripRingtone()
-    }
-
-    check()
-    const observer = new MutationObserver(check)
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['class', 'style', 'hidden'],
-    })
+    if (driverStatus === 'online') check()
 
     return () => {
-      observer.disconnect()
+      stopped = true
+      clearTimeout(timer)
       document.removeEventListener('pointerdown', unlock)
       stopTripRingtone()
+      setSoundBlocked(false)
     }
   }, [driverStatus])
-  /* =============================================================================== */
 
   // Sync sidebar when the header toggles online/offline
   useEffect(() => {
@@ -1105,6 +1111,16 @@ const Driver_overviewpage = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {soundBlocked && (
+        <button
+          type="button"
+          className="dov-btn"
+          style={{ position: 'fixed', top: 16, left: '50%', transform: 'translateX(-50%)', zIndex: 99999 }}
+        >
+          🔔 New trip! Tap for sound
+        </button>
       )}
 
       {toast && (
