@@ -42,7 +42,8 @@ DEFAULT_ORIGINS = (
     "http://127.0.0.1:3000,"
     "http://localhost:5173,"
     "http://127.0.0.1:5173,"
-    "https://vista-ridee.vercel.app"
+    "https://vista-ridee.vercel.app",
+    "https://vistaridee.biswayanmazumder27.workers.dev"
 )
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", DEFAULT_ORIGINS).split(",") if o.strip()
