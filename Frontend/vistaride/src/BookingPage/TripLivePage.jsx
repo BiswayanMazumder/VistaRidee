@@ -6,6 +6,7 @@ import { apiGet, apiPost } from '../Components/StateTransfer'
 import { getOverlayClasses, loadMaps } from './BookingPage'
 import TripChat from '../reusable_Components/TripChat'
 import { createMover } from './vehicleMotion'
+import TripEditSheet from './TripEditSheet'
 
 const BOOKING_PATH = '/go/home'
 const POLL_MS = 3000
@@ -24,6 +25,7 @@ const TripLivePage = () => {
   const [showCancel, setShowCancel] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [showSafety, setShowSafety] = useState(false)
+  const [editing, setEditing] = useState(null)
 
   const [mapReady, setMapReady] = useState(false)
 
@@ -200,6 +202,17 @@ const TripLivePage = () => {
     ? Math.max(Math.floor((waitSec - waiting.free_seconds) / 60), 0) * waiting.rate_per_min
     : 0
   const billedWait = status === 'in_progress' && waiting ? waiting.fee : 0
+  const cashExtra = (trip && trip.cash_extra) || 0
+
+  useEffect(() => {
+    if (!mapReady || !trip) return
+    pickupMarkerRef.current?.setPosition({ lat: trip.pickup.lat, lng: trip.pickup.lng })
+    dropMarkerRef.current?.setPosition({ lat: trip.drop.lat, lng: trip.drop.lng })
+    tripLineRef.current?.setMap(null)
+    tripLineRef.current = null
+    lastRouteRef.current = { key: '', at: 0 }
+    fittedRef.current = ''
+  }, [mapReady, tripKey])
 
   useEffect(() => {
     if (!mapReady || !trip) return
@@ -522,8 +535,18 @@ const TripLivePage = () => {
 
               {trip && (
                 <div className="vl-card">
-                  <div className="vl-stop">{trip.pickup.address}</div>
-                  <div className="vl-stop drop">{trip.drop.address}</div>
+                  {['pickup', 'drop'].map((key) => (
+                    <div key={key} className={key === 'drop' ? 'vl-stop drop' : 'vl-stop'}>
+                      <button
+                        className="vl-change"
+                        disabled={!trip.edit?.[`${key}_allowed`]}
+                        onClick={() => setEditing(key)}
+                      >
+                        <span>{trip[key].address}</span>
+                        {trip.edit?.[`${key}_allowed`] && <em>Change</em>}
+                      </button>
+                    </div>
+                  ))}
                   <div className="vl-fare">
                     {trip.payment_method === 'online'
                       ? <span className="vl-paid">✓ Paid online</span>
@@ -558,6 +581,19 @@ const TripLivePage = () => {
           )}
         </section>
       </main>
+
+      {editing && !ended && trip?.edit?.[`${editing}_allowed`] && (
+        <TripEditSheet
+          field={editing}
+          code={code}
+          trip={trip}
+          onClose={() => setEditing(null)}
+          onDone={(message) => {
+            setEditing(null)
+            setNotice(message)
+          }}
+        />
+      )}
 
       {showCancel && (
         <div className="vt-modal-bg" onClick={() => !cancelling && setShowCancel(false)}>

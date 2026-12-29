@@ -4,6 +4,7 @@ import 'leaflet/dist/leaflet.css'
 import { apiRequest } from '../../Components/StateTransfer'
 import TripChat from '../../reusable_Components/TripChat'
 import CashBadge from '../../reusable_Components/CashBadge'
+import { enableNavAlerts, openMapsTab, redirectMapsTab } from './navAlerts'
 
 const api = async (path, options) => {
   const res = await apiRequest(path, options)
@@ -53,7 +54,8 @@ const startNavigation = (dest, driverPos) => {
     return
   }
 
-  window.open(webUrl, '_blank', 'noopener,noreferrer')
+  if (isMobile) window.open(webUrl, '_blank', 'noopener,noreferrer')
+  else openMapsTab(webUrl)
 }
 const pin = (kind) =>
   L.divIcon({
@@ -280,6 +282,11 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
   const [otp, setOtp] = useState('')
   const [otpError, setOtpError] = useState('')
   const stage = trip.status
+  const [alerts, setAlerts] = useState('off')
+
+  useEffect(() => {
+    if (window.Notification && Notification.permission === 'granted') enableNavAlerts().then(setAlerts)
+  }, [])
 
   useEffect(() => {
     setOtp('')
@@ -321,8 +328,38 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
   const navTarget = stage === 'in_progress' ? trip.drop : trip.pickup
   const navLabel = stage === 'in_progress' ? 'Navigate to dropoff' : 'Navigate to pickup'
   const openNavigation = () => {
+    enableNavAlerts()
     startNavigation(navTarget, driver)
   }
+
+  const [changed, setChanged] = useState(null)
+  const lastStops = useRef(null)
+
+  useEffect(() => {
+    if (!changed) return undefined
+    const original = document.title
+    document.title = '⚠ Route changed'
+    return () => {
+      document.title = original
+    }
+  }, [changed])
+  const pickupKey = `${trip.pickup.lat},${trip.pickup.lng}`
+  const dropKey = `${trip.drop.lat},${trip.drop.lng}`
+
+  useEffect(() => {
+    const last = lastStops.current
+    lastStops.current = { code: trip.trip_code, pickupKey, dropKey }
+    if (!last || last.code !== trip.trip_code) return
+    const field = last.pickupKey !== pickupKey ? 'pickup' : last.dropKey !== dropKey ? 'drop' : null
+    if (!field) return
+    setChanged(field)
+    if (navigator.vibrate) navigator.vibrate([300, 100, 300])
+    if (stage !== 'arrived' && field === (stage === 'in_progress' ? 'drop' : 'pickup')) {
+      redirectMapsTab(mapsWebUrl(trip[field], driver))
+    }
+  }, [trip.trip_code, pickupKey, dropKey])
+
+  const changedIsCurrentLeg = changed === (stage === 'in_progress' ? 'drop' : 'pickup')
   const [copied, setCopied] = useState(false)
   const copyAddress = async () => {
     try {
@@ -361,7 +398,39 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
   return (
     <div className="dtf-trip">
       <TripMap driver={driver} pickup={trip.pickup} drop={trip.drop} route={route} fit={fit}
-        fitKey={`${trip.trip_code}:${stage}:${driver ? 1 : 0}`} />
+        fitKey={`${trip.trip_code}:${stage}:${driver ? 1 : 0}:${pickupKey}:${dropKey}`} />
+
+      {changed && (
+        <div className="dtf-sheet-back">
+          <div className="dtf-sheet" role="alertdialog" aria-modal="true" aria-labelledby="dtf-change-title">
+            <div className="dtf-sheet-icon">!</div>
+            <h2 id="dtf-change-title">Rider changed the {changed}</h2>
+            <p>{trip[changed].address}</p>
+            {changedIsCurrentLeg && stage !== 'arrived' ? (
+              <>
+                <button
+                  type="button"
+                  className="dtf-primary"
+                  autoFocus
+                  onClick={() => {
+                    setChanged(null)
+                    openNavigation()
+                  }}
+                >
+                  Update Google Maps
+                </button>
+                <button type="button" className="dtf-sheet-danger" onClick={() => setChanged(null)}>
+                  Not now
+                </button>
+              </>
+            ) : (
+              <button type="button" className="dtf-primary" autoFocus onClick={() => setChanged(null)}>
+                Got it
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <CashBadge key={trip.trip_code} trip={trip} waitingLive={liveFee} />
 
@@ -370,6 +439,14 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
 
         <div className="dtf-panel-body">
           <h2 className="dtf-headline">{headline}</h2>
+          {alerts !== 'on' && (
+            <div className="dtf-note">
+              {alerts === 'blocked'
+                ? 'Notifications are blocked. Allow them in browser settings. '
+                : 'Turn on alerts to hear about route changes. '}
+              <button type="button" onClick={() => enableNavAlerts().then(setAlerts)}>Turn on alerts</button>
+            </div>
+          )}
           {eta && stage !== 'arrived' && <p className="dtf-eta">Arriving at {eta}</p>}
 
 
@@ -558,6 +635,14 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     }
   }, [online, tick])
 
+  useEffect(() => {
+    const sw = navigator.serviceWorker
+    if (!online || !sw) return undefined
+    const onMessage = (e) => e.data && e.data.type === 'trip-changed' && tick()
+    sw.addEventListener('message', onMessage)
+    return () => sw.removeEventListener('message', onMessage)
+  }, [online, tick])
+
   const offerKey = offer ? offer.id : null
   useEffect(() => {
     if (offerKey === null) return undefined
@@ -573,6 +658,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
 
   const accept = async () => {
     if (!offer || busy) return
+    enableNavAlerts()
     setBusy(true)
     try {
       await api(`/api/driver/offers/${offer.id}/accept`, { method: 'POST', body: {} })

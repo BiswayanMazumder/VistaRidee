@@ -105,6 +105,7 @@ DISPATCH_RADIUS_STEP_KM = float(os.getenv("DISPATCH_RADIUS_STEP_KM") or "1")
 DISPATCH_MAX_BROADCAST = int(os.getenv("DISPATCH_MAX_BROADCAST") or "10")
 _rate_lock = threading.Lock()
 _pool = ThreadPoolExecutor(max_workers=8)
+_push_pool = ThreadPoolExecutor(max_workers=2)
 _last_nominatim_ts = 0.0
 _redis = None
 
@@ -5974,6 +5975,7 @@ def trip_details(cur, trip):
     billed_wait = waiting["fee"] if trip["status"] in ("in_progress", "completed") else 0
     return {
         "waiting": waiting,
+        **trip_edit_info(cur, trip),
         "pickup": {"address": r[0], "lat": r[1], "lng": r[2]},
         "drop": {"address": r[3], "lat": r[4], "lng": r[5]},
         "distance_km": money(r[6]),
@@ -6401,7 +6403,7 @@ def driver_active_trip(cur, uid):
                rt.name, ru.username,
                (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = t.rider_id),
                (SELECT COUNT(*) FROM trips x WHERE x.rider_id = t.rider_id AND x.status = 'completed'),
-               ds.lat, ds.lng, t.payment_method, t.rider_total
+               ds.lat, ds.lng, t.payment_method, t.rider_total, t.cash_extra
         FROM trips t
         JOIN app_users ru ON ru.id = t.rider_id
         LEFT JOIN ride_types rt ON rt.slug = t.ride_type
@@ -6427,7 +6429,7 @@ def driver_active_trip(cur, uid):
         "rider_trips": int(r[17] or 0),
         "driver_lat": r[18], "driver_lng": r[19],
         "payment_method": r[20],
-        "collect_cash": money(r[21]) if r[20] == "cash" else waiting["fee"],
+        "collect_cash": money(r[21]) if r[20] == "cash" else money(waiting["fee"] + float(r[22])),
     }
 
 
@@ -6562,10 +6564,10 @@ def driver_trip_complete(conn, uid, trip_code):
             (trip["id"],),
         )
         payout, tip, dist, pickup_addr, drop_addr, rider_total = cur.fetchone()
-        cur.execute("SELECT payment_method, waiting_fee FROM trips WHERE id = %s", (trip["id"],))
-        method, waiting_fee = cur.fetchone()
-        if method == "online":  # driver keeps the waiting cash, so deduct it from his credit
-            entry, amount = "trip", payout - tip - waiting_fee
+        cur.execute("SELECT payment_method, waiting_fee, cash_extra FROM trips WHERE id = %s", (trip["id"],))
+        method, waiting_fee, cash_extra = cur.fetchone()
+        if method == "online":
+            entry, amount = "trip", payout - tip - waiting_fee - cash_extra
         else:  # driver already holds the cash, so he owes the commission
             entry, amount = "fee", -((rider_total or 0) - (payout - tip))
         cur.execute(
@@ -6583,7 +6585,7 @@ def driver_trip_complete(conn, uid, trip_code):
         "summary": {
             "trip_code": trip_code,
             "payment_method": method,
-            "collect_cash": money(rider_total) if method == "cash" else money(waiting_fee),
+            "collect_cash": money(rider_total) if method == "cash" else money(waiting_fee + cash_extra),
             "waiting_fee": money(waiting_fee),
             "fare": money(rider_total if rider_total is not None else payout),
             "payout": money(payout), "tip": money(tip),
@@ -7438,6 +7440,32 @@ def ensure_payment_schema(conn):
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS arrived_at TIMESTAMPTZ")
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS waiting_minutes INTEGER NOT NULL DEFAULT 0")
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS waiting_fee NUMERIC(10,2) NOT NULL DEFAULT 0")
+        for column in ("original_pickup_lat", "original_pickup_lng", "original_drop_lat", "original_drop_lng"):
+            cur.execute(f"ALTER TABLE trips ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION")
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS cash_extra NUMERIC(10,2) NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS edit_count INTEGER NOT NULL DEFAULT 0")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS driver_push_subscriptions (
+                endpoint TEXT PRIMARY KEY,
+                driver_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+                subscription JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trip_fare_refunds (
+                id BIGSERIAL PRIMARY KEY,
+                trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                payment_intent TEXT NOT NULL,
+                amount NUMERIC(10,2) NOT NULL,
+                refund_id TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
     conn.commit()
     log.info("startup: payment schema ready")
 
@@ -7477,8 +7505,37 @@ def trip_paid_online(conn, trip_code):
     return bool(row) and row[0] == "online"
 
 
+def process_partial_refunds():
+    conn = None
+    try:
+        conn = db_connect()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, payment_intent, amount FROM trip_fare_refunds "
+                "WHERE refund_id IS NULL LIMIT 20 FOR UPDATE SKIP LOCKED"
+            )
+            for row_id, intent, amount in cur.fetchall():
+                try:
+                    refund = stripe.Refund.create(
+                        payment_intent=intent,
+                        amount=int(round(float(amount) * 100)),
+                        idempotency_key=f"fare-refund-{row_id}",
+                    )
+                    cur.execute("UPDATE trip_fare_refunds SET refund_id = %s WHERE id = %s", (refund.id, row_id))
+                except Exception:
+                    log.exception("partial refund %s failed, will retry", row_id)
+        conn.commit()
+    except Exception:
+        log.exception("process_partial_refunds failed")
+        if conn:
+            conn.rollback()
+    finally:
+        if conn:
+            conn.close()
+
+
 def process_refunds():
-    """Refunds every payment whose trip was cancelled. Safe to call repeatedly. Never raises."""
+    process_partial_refunds()
     conn = None
     try:
         conn = db_connect()
@@ -8242,6 +8299,347 @@ def chat_socket(ws):
                 _chat_rooms.pop(trip_id, None)
         if not chat_online(trip_id, role):
             chat_broadcast(trip_id, {"type": "presence", "online": False}, only_role=peer)
+DROP_EDIT_MAX_KM = float(os.getenv("DROP_EDIT_MAX_KM") or "3")
+PICKUP_EDIT_MAX_KM = float(os.getenv("PICKUP_EDIT_MAX_KM") or "5")
+TRIP_MAX_EDITS = int(os.getenv("TRIP_MAX_EDITS") or "5")
+ARRIVED_SMALL_MOVE_KM = 0.15
+PICKUP_EDIT_STATUSES = ("requested", "accepted", "arrived")
+DROP_EDIT_STATUSES = ("requested", "accepted", "arrived", "in_progress")
+
+
+def trip_edit_row(cur, trip_id):
+    cur.execute(
+        """
+        SELECT pickup_lat, pickup_lng, drop_lat, drop_lng,
+               COALESCE(original_pickup_lat, pickup_lat), COALESCE(original_pickup_lng, pickup_lng),
+               COALESCE(original_drop_lat, drop_lat), COALESCE(original_drop_lng, drop_lng),
+               rider_total, distance_km, duration_min, surge_multiplier, payment_method,
+               cash_extra, edit_count
+        FROM trips WHERE id = %s
+        """,
+        (trip_id,),
+    )
+    keys = ("plat", "plng", "dlat", "dlng", "oplat", "oplng", "odlat", "odlng",
+            "fare", "km", "min", "surge", "method", "cash_extra", "edits")
+    return dict(zip(keys, cur.fetchone()))
+
+
+def trip_edit_info(cur, trip):
+    row = trip_edit_row(cur, trip["id"])
+    left = max(0, TRIP_MAX_EDITS - row["edits"])
+    return {
+        "cash_extra": money(row["cash_extra"]),
+        "edit": {
+            "pickup_allowed": left > 0 and trip["status"] in PICKUP_EDIT_STATUSES,
+            "drop_allowed": left > 0 and trip["status"] in DROP_EDIT_STATUSES,
+            "original_pickup": {"lat": row["oplat"], "lng": row["oplng"]},
+            "original_drop": {"lat": row["odlat"], "lng": row["odlng"]},
+            "pickup_max_km": PICKUP_EDIT_MAX_KM,
+            "drop_max_km": DROP_EDIT_MAX_KM,
+            "left": left,
+        },
+    }
+
+
+def route_estimate(origin, destination):
+    key = os.getenv("GOOGLE_MAPS_API")
+    if key:
+        try:
+            res = requests.post(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                headers={"X-Goog-Api-Key": key, "X-Goog-FieldMask": "routes.distanceMeters,routes.duration"},
+                json={
+                    "origin": {"location": {"latLng": {"latitude": origin[0], "longitude": origin[1]}}},
+                    "destination": {"location": {"latLng": {"latitude": destination[0], "longitude": destination[1]}}},
+                    "travelMode": "DRIVE",
+                    "routingPreference": "TRAFFIC_AWARE",
+                },
+                timeout=TIMEOUT,
+            )
+            res.raise_for_status()
+            route = res.json()["routes"][0]
+            return route["distanceMeters"] / 1000.0, float(route["duration"].rstrip("s")) / 60.0, True
+        except Exception:
+            log.exception("route_estimate: routes api failed")
+    km = haversine_km(origin[0], origin[1], destination[0], destination[1]) * ROAD_FACTOR
+    return km, km / DEFAULT_SPEED_KMH * 60.0, False
+
+
+def price_trip_edit(trip, row, field, point):
+    old_pickup = (row["plat"], row["plng"])
+    old_drop = (row["dlat"], row["dlng"])
+    new_pickup = point if field == "pickup" else old_pickup
+    new_drop = point if field == "drop" else old_drop
+    old_job = _pool.submit(route_estimate, old_pickup, old_drop)
+    new_job = _pool.submit(route_estimate, new_pickup, new_drop)
+    old_km, old_min, old_real = old_job.result()
+    new_km, new_min, new_real = new_job.result()
+    if old_real != new_real:
+        return None
+
+    products = get_pricing_products()
+    prod = next((x for x in products if x["id"] == trip["ride_type"]), products[0])
+    city_mult = pricing_city(*new_pickup)[1]
+    tax = 1 + PRICING_GST_RATE
+    fare = float(row["fare"] or 0)
+    delta = (
+        prod["per_km"] * (max(new_km, MIN_BILLABLE_KM) - max(old_km, MIN_BILLABLE_KM))
+        + prod["per_min"] * prod["time_factor"] * (new_min - old_min)
+    ) * city_mult * float(row["surge"] or 1) * tax
+    floor = min(fare, (prod["min_fare"] * city_mult + prod["booking_fee"]) * tax)
+    new_fare = round(max(floor, fare + delta), 2)
+    return {
+        "old_fare": round(fare, 2),
+        "new_fare": new_fare,
+        "diff": round(new_fare - fare, 2),
+        "distance_km": round(max(0.1, float(row["km"] or old_km) + new_km - old_km), 2),
+        "duration_min": round(max(1.0, float(row["min"] or old_min) + new_min - old_min), 1),
+    }
+
+
+def edit_snapshot(row):
+    return [row["plat"], row["plng"], row["dlat"], row["dlng"], float(row["fare"] or 0), row["method"]]
+
+
+def edit_problem(trip, row, field, point):
+    allowed = PICKUP_EDIT_STATUSES if field == "pickup" else DROP_EDIT_STATUSES
+    if trip["status"] not in allowed:
+        return "You can no longer change this location."
+    if row["edits"] >= TRIP_MAX_EDITS:
+        return "You have reached the change limit for this ride."
+    origin = (row["oplat"], row["oplng"]) if field == "pickup" else (row["odlat"], row["odlng"])
+    limit = PICKUP_EDIT_MAX_KM if field == "pickup" else DROP_EDIT_MAX_KM
+    if haversine_km(origin[0], origin[1], *point) > limit:
+        return f"Choose a place within {limit:g} km of your original {field}."
+    other = (row["dlat"], row["dlng"]) if field == "pickup" else (row["plat"], row["plng"])
+    if haversine_km(other[0], other[1], *point) < 0.05:
+        return "Pickup and dropoff are too close together."
+    return None
+
+
+@app.post("/api/rides/request/<trip_code>/edit/preview")
+@rider_db
+def ride_edit_preview(conn, uid, trip_code):
+    data = body_dict()
+    field = data.get("field")
+    point = valid_coords(data.get("lat"), data.get("lng"))
+    address = str(data.get("address") or "").strip()[:300]
+    if field not in ("pickup", "drop") or not point or not address:
+        return error("Choose a valid location.")
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        row = trip_edit_row(cur, trip["id"])
+        problem = edit_problem(trip, row, field, point)
+        if not problem and field == "pickup" and trip["status"] == "arrived":
+            moved = haversine_km(row["plat"], row["plng"], *point)
+            waiting = waiting_info(cur, trip_code)
+            if moved > ARRIVED_SMALL_MOVE_KM and waiting["seconds"] >= waiting["free_seconds"]:
+                problem = "Waiting charges have started, so pickup can only move up to 150 m."
+    conn.rollback()
+    if problem:
+        return error(problem, 409)
+
+    quote = price_trip_edit(trip, row, field, point)
+    if quote is None:
+        return error("Could not calculate the new fare. Please try again.", 502)
+    token = secrets.token_urlsafe(18)
+    get_redis().set(
+        f"trip:edit:{token}",
+        json.dumps({**quote, "trip_code": trip_code, "uid": uid, "field": field, "lat": point[0],
+                    "lng": point[1], "address": address, "snapshot": edit_snapshot(row)}),
+        ex=120,
+    )
+    return jsonify({"ok": True, "token": token, "payment_method": row["method"], **quote})
+
+
+@app.post("/api/rides/request/<trip_code>/edit/confirm")
+@rider_db
+def ride_edit_confirm(conn, uid, trip_code):
+    r = get_redis()
+    key = f"trip:edit:{str(body_dict().get('token') or '')[:64]}"
+    raw = r.get(key)
+    if not raw:
+        return error("This new fare has expired. Please try again.", 404)
+    q = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if q["uid"] != uid or q["trip_code"] != trip_code:
+        return error("Ride not found.", 404)
+    field, point = q["field"], (q["lat"], q["lng"])
+    stale_sessions = []
+
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)
+        if not trip or trip["rider_id"] != uid:
+            return error("Ride not found.", 404)
+        row = trip_edit_row(cur, trip["id"])
+        problem = edit_problem(trip, row, field, point)
+        if problem:
+            return error(problem, 409)
+        if edit_snapshot(row) != q["snapshot"]:
+            return error("Your ride changed. Please review the fare again.", 409)
+
+        moved = haversine_km(row["plat"], row["plng"], *point) if field == "pickup" else 0
+        rearrive = trip["status"] == "arrived" and moved > ARRIVED_SMALL_MOVE_KM
+        if rearrive:
+            waiting = waiting_info(cur, trip_code)
+            if waiting["seconds"] >= waiting["free_seconds"]:
+                return error("Waiting charges have started, so pickup can only move up to 150 m.", 409)
+
+        diff = q["diff"]
+        extra = float(row["cash_extra"])
+        if row["method"] == "online":
+            if diff >= 0:
+                extra += diff
+            else:
+                used = min(extra, -diff)
+                extra -= used
+                refund = round(-diff - used, 2)
+                if refund > 0:
+                    cur.execute(
+                        "INSERT INTO trip_fare_refunds (trip_id, payment_intent, amount) "
+                        "SELECT %s, payment_intent, %s FROM trip_payments "
+                        "WHERE trip_id = %s AND status = 'booked' ORDER BY id DESC LIMIT 1",
+                        (trip["id"], refund, trip["id"]),
+                    )
+
+        cur.execute(
+            f"""
+            UPDATE trips SET
+                original_{field}_lat = COALESCE(original_{field}_lat, {field}_lat),
+                original_{field}_lng = COALESCE(original_{field}_lng, {field}_lng),
+                {field}_lat = %s, {field}_lng = %s, {field}_address = %s,
+                rider_total = %s, distance_time_fare = GREATEST(distance_time_fare + %s, 0),
+                distance_km = %s, duration_min = %s, cash_extra = %s, edit_count = edit_count + 1
+            WHERE id = %s
+            """,
+            (point[0], point[1], q["address"], q["new_fare"], round(diff / (1 + PRICING_GST_RATE), 2),
+             q["distance_km"], q["duration_min"], round(extra, 2), trip["id"]),
+        )
+        if rearrive:
+            cur.execute("UPDATE trips SET status = 'accepted', arrived_at = NULL WHERE id = %s", (trip["id"],))
+        cur.execute(
+            "UPDATE trip_payments SET status = 'expired' WHERE trip_id = %s AND status = 'pending' "
+            "AND booking->>'kind' = 'prepay' RETURNING session_id",
+            (trip["id"],),
+        )
+        stale_sessions = [s[0] for s in cur.fetchall()]
+        if trip["driver_id"]:
+            cur.execute(
+                "INSERT INTO notifications (user_id, kind, title, body) VALUES (%s, 'trip', %s, %s)",
+                (trip["driver_id"], f"Rider changed the {field}", q["address"]),
+            )
+        cur.execute("DELETE FROM trip_offers WHERE trip_id = %s AND status = 'pending'", (trip["id"],))
+        advance_dispatch(cur, lock_trip(cur, trip_code))
+    conn.commit()
+    r.delete(key)
+    for session_id in stale_sessions:
+        try:
+            stripe.checkout.Session.expire(session_id)
+        except Exception:
+            log.exception("edit: could not expire checkout")
+    if trip["driver_id"]:
+        invalidate_driver_overview(trip["driver_id"])
+        _push_pool.submit(
+            send_location_push, trip["driver_id"], field, q["address"], point[0], point[1],
+            field == "pickup" or trip["status"] == "in_progress",
+        )
+    process_partial_refunds()
+    return jsonify({"ok": True, "field": field, "new_fare": q["new_fare"], "diff": q["diff"]})
+
+
+PUSH_HOSTS = ("fcm.googleapis.com", "push.services.mozilla.com", "push.apple.com", "notify.windows.com")
+
+
+def valid_push_endpoint(url):
+    match = re.match(r"^https://([A-Za-z0-9.\-]+)/", url)
+    return bool(match) and any(match[1] == h or match[1].endswith("." + h) for h in PUSH_HOSTS)
+
+
+@app.get("/api/driver/push/key")
+@driver_only
+def driver_push_key(conn, uid):
+    key = os.getenv("VAPID_PUBLIC_KEY")
+    if not key:
+        return error("Push notifications are not configured.", 500)
+    return jsonify({"ok": True, "key": key})
+
+
+@app.post("/api/driver/push/subscribe")
+@driver_only
+def driver_push_subscribe(conn, uid):
+    sub = body_dict().get("subscription")
+    if not isinstance(sub, dict) or not valid_push_endpoint(str(sub.get("endpoint") or "")) or not sub.get("keys"):
+        return error("Invalid subscription.")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO driver_push_subscriptions (endpoint, driver_id, subscription) VALUES (%s, %s, %s)
+            ON CONFLICT (endpoint) DO UPDATE SET driver_id = EXCLUDED.driver_id, subscription = EXCLUDED.subscription
+            """,
+            (sub["endpoint"], uid, Json(sub)),
+        )
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+def push_db(query, args, fetch=False):
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query, args)
+            rows = cur.fetchall() if fetch else []
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def send_location_push(driver_id, field, address, lat, lng, navigate):
+    try:
+        from pywebpush import WebPushException, webpush
+
+        private_key = os.getenv("VAPID_PRIVATE_KEY")
+        if not private_key:
+            log.error("push: VAPID_PRIVATE_KEY is not set")
+            return
+        url = (
+            f"https://www.google.com/maps/dir/?api=1&destination={lat},{lng}&travelmode=driving&dir_action=navigate"
+            if navigate else ""
+        )
+        payload = json.dumps({
+            "title": f"Rider changed the {field}",
+            "body": f"{address}\nTap to update navigation" if navigate else address,
+            "url": url,
+        })
+        subscriptions = push_db(
+            "SELECT endpoint, subscription FROM driver_push_subscriptions "
+            "WHERE driver_id = %s ORDER BY created_at DESC LIMIT 3",
+            (driver_id,), fetch=True,
+        )
+        log.warning("push: driver %s has %s subscription(s)", driver_id, len(subscriptions))
+        for endpoint, sub in subscriptions:
+            try:
+                webpush(
+                    subscription_info=sub,
+                    data=payload,
+                    vapid_private_key=private_key,
+                    vapid_claims={"sub": os.getenv("VAPID_SUBJECT") or "mailto:admin@vistaride.local"},
+                    ttl=600,
+                    headers={"Urgency": "high"},
+                    timeout=4,
+                )
+            except WebPushException as e:
+                if e.response is not None and e.response.status_code in (404, 410):
+                    push_db("DELETE FROM driver_push_subscriptions WHERE endpoint = %s", (endpoint,))
+                else:
+                    log.exception("push: send failed")
+            except requests.RequestException:
+                log.exception("push: service unreachable")
+    except Exception:
+        log.exception("push: location alert failed")
+
+
 init_db()
 
 if __name__ == "__main__":
