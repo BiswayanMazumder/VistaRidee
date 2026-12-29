@@ -103,7 +103,7 @@ DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{8,64}$")
 DISPATCH_BROADCAST_RADIUS_KM = float(os.getenv("DISPATCH_BROADCAST_RADIUS_KM") or "2")
 DISPATCH_RADIUS_STEP_KM = float(os.getenv("DISPATCH_RADIUS_STEP_KM") or "1")
 DISPATCH_MAX_BROADCAST = int(os.getenv("DISPATCH_MAX_BROADCAST") or "10")
-QUEUED_DISPATCH_MAX_REM_KM = float(os.getenv("QUEUED_DISPATCH_MAX_REM_KM") or "40.0")
+QUEUED_DISPATCH_MAX_REM_KM = float(os.getenv("QUEUED_DISPATCH_MAX_REM_KM") or "4.0")
 _rate_lock = threading.Lock()
 _pool = ThreadPoolExecutor(max_workers=8)
 _push_pool = ThreadPoolExecutor(max_workers=2)
@@ -206,6 +206,9 @@ CREATE TABLE IF NOT EXISTS trip_offers (
 CREATE INDEX IF NOT EXISTS idx_offers_driver ON trip_offers (driver_id, status, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_one_accepted_offer ON trip_offers (trip_id) WHERE status = 'accepted';
 ALTER TABLE trip_offers ADD COLUMN IF NOT EXISTS driver_cancelled_at TIMESTAMPTZ;
+ALTER TABLE trip_offers DROP CONSTRAINT IF EXISTS trip_offers_status_check;
+ALTER TABLE trip_offers ADD CONSTRAINT trip_offers_status_check
+    CHECK (status IN ('pending','accepted','rejected','expired','taken'));
 
 CREATE TABLE IF NOT EXISTS trip_ratings (
     trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
@@ -5536,7 +5539,7 @@ def live_supply_by_type(conn, lat, lng, radius_km):
         if float(rem_km or 0) > QUEUED_DISPATCH_MAX_REM_KM:
             continue
         dist = haversine_km(lat, lng, dlat, dlng)
-        if dist <= radius_km:
+        if dist + float(rem_km or 0) <= radius_km:
             out.setdefault(ride_type, []).append(dist + float(rem_km or 0))
     for v in out.values():
         v.sort()
@@ -6532,11 +6535,22 @@ def driver_active_trip(cur, uid):
     
 
 
+def other_ride_in_progress(cur, uid, trip_id):
+    cur.execute(
+        "SELECT 1 FROM trips WHERE driver_id = %s AND status = 'in_progress' AND id <> %s",
+        (uid, trip_id),
+    )
+    return cur.fetchone() is not None
+
+
 def _free_driver(cur, uid):
     cur.execute(
         "UPDATE driver_state SET status = 'online', updated_at = NOW() "
-        "WHERE driver_id = %s AND status = 'on_trip' RETURNING lat, lng",
-        (uid,),
+        "WHERE driver_id = %s AND status = 'on_trip' "
+        "AND NOT EXISTS (SELECT 1 FROM trips WHERE driver_id = %s "
+        "AND status IN ('accepted', 'arrived', 'in_progress')) "
+        "RETURNING lat, lng",
+        (uid, uid),
     )
     pos = cur.fetchone()
     cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
@@ -6571,6 +6585,8 @@ def driver_trip_arrived(conn, uid, trip_code):
         trip = lock_trip(cur, trip_code)
         if not trip or trip["driver_id"] != uid:
             return error("Trip not found.", 404)
+        if other_ride_in_progress(cur, uid, trip["id"]):
+            return error("Complete your current trip first.", 409)
         if trip["status"] == "accepted":
             if ARRIVE_RADIUS_KM > 0:
                 cur.execute("SELECT lat, lng FROM driver_state WHERE driver_id = %s", (uid,))
@@ -6610,6 +6626,8 @@ def driver_trip_start(conn, uid, trip_code):
         trip = lock_trip(cur, trip_code)
         if not trip or trip["driver_id"] != uid:
             return error("Trip not found.", 404)
+        if other_ride_in_progress(cur, uid, trip["id"]):
+            return error("Complete your current trip first.", 409)
         if trip["status"] == "in_progress":
             payload = driver_active_trip(cur, uid)
         elif trip["status"] != "arrived":
