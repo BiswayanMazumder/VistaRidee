@@ -9,8 +9,8 @@ import { createMover } from './vehicleMotion'
 import TripEditSheet from './TripEditSheet'
 
 const BOOKING_PATH = '/go/home'
-const POLL_MS = 3000
-const ROUTE_REFRESH_MS = 15000
+const POLL_MS = 1500
+const ROUTE_REFRESH_MS = 8000
 
 const short = (a) => (a || '').split(',')[0].trim()
 
