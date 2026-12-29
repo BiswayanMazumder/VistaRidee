@@ -172,37 +172,34 @@ const TripsandActivity = () => {
   const status = overview ? overview.driver.status : 'offline'
 
   useEffect(() => {
-    if (status === 'offline' || !navigator.geolocation) return undefined
-    let stopped = false
-    const beat = () => {
-      navigator.geolocation.getCurrentPosition(
-        async ({ coords }) => {
-          if (stopped) return
-          try {
-            await apiRequest('/api/driver/heartbeat', {
-              method: 'POST',
-              body: {
-                lat: coords.latitude,
-                lng: coords.longitude,
-                heading: Number.isFinite(coords.heading) ? coords.heading : null,
-                speed: Number.isFinite(coords.speed) ? coords.speed : null,
-              },
-            })
-          } catch (e) {
-            console.warn('Heartbeat skipped:', e.message)
-          }
-        },
-        (err) => console.warn('Heartbeat location error:', err.message),
-        { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
-      )
-    }
-    beat()
-    const id = setInterval(beat, 15000)
-    return () => {
-      stopped = true
-      clearInterval(id)
-    }
-  }, [status])
+  if (status === 'offline' || !navigator.geolocation) return undefined
+  let stopped = false
+
+  navigator.geolocation.getCurrentPosition(
+    async ({ coords }) => {
+      if (stopped) return
+      try {
+        await apiRequest('/api/driver/heartbeat', {
+          method: 'POST',
+          body: {
+            lat: coords.latitude,
+            lng: coords.longitude,
+            heading: Number.isFinite(coords.heading) ? coords.heading : null,
+            speed: Number.isFinite(coords.speed) ? coords.speed : null,
+          },
+        })
+      } catch (e) {
+        console.warn('Heartbeat skipped:', e.message)
+      }
+    },
+    (err) => console.warn('Heartbeat location error:', err.message),
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+  )
+
+  return () => {
+    stopped = true
+  }
+}, [status])
 
   useEffect(() => {
     if (status === 'offline') return undefined

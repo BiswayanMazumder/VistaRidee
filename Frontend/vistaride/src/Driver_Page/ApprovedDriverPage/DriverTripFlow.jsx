@@ -5,6 +5,7 @@ import { apiRequest } from '../../Components/StateTransfer'
 import TripChat from '../../reusable_Components/TripChat'
 import CashBadge from '../../reusable_Components/CashBadge'
 import { enableNavAlerts, openMapsTab, redirectMapsTab } from './navAlerts'
+import { useDriverLocationSender } from '../../reusable_Components/liveLocation'
 
 const api = async (path, options) => {
   const res = await apiRequest(path, options)
@@ -73,7 +74,7 @@ const useGps = (enabled) => {
     const id = navigator.geolocation.watchPosition(
       (p) => setPos({ lat: p.coords.latitude, lng: p.coords.longitude }),
       () => {},
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     )
     return () => navigator.geolocation.clearWatch(id)
   }, [enabled])
@@ -617,6 +618,7 @@ const ActiveTrip = ({ trip, queuedTrip, busy, onArrived, onStart, onComplete, on
 
 /* ---------- main component ---------- */
 const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
+  useDriverLocationSender(online)
   const [offer, setOffer] = useState(null)
   const [left, setLeft] = useState(0)
   const [trip, setTrip] = useState(null)

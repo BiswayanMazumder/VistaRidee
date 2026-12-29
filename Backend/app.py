@@ -147,6 +147,9 @@ CREATE TABLE IF NOT EXISTS driver_online_sessions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS uq_one_open_session ON driver_online_sessions (driver_id) WHERE ended_at IS NULL;
 
+ALTER TABLE driver_state ADD COLUMN IF NOT EXISTS heading DOUBLE PRECISION;
+ALTER TABLE driver_state ADD COLUMN IF NOT EXISTS speed_mps DOUBLE PRECISION;
+
 -- Trips, incoming requests, ratings
 CREATE TABLE IF NOT EXISTS trips (
     id BIGSERIAL PRIMARY KEY,
@@ -2425,50 +2428,17 @@ def pricing_quote_lookup(quote_id):
         return error("This price has expired. Please search again.", 404)
     return jsonify(data)
 @app.post("/api/driver/heartbeat")
-# @session_required
 @driver_only
 def driver_heartbeat(conn, uid):
-    data = body_dict()
-    c = valid_coords(data.get("lat"), data.get("lng"))
-    if not c:
+    loc = parse_location(body_dict())
+    if not loc:
         return error("Valid 'lat' and 'lng' are required.")
-    heading = pick_float(data, "heading")
-    speed = pick_float(data, "speed")
-    if heading is not None and not (0 <= heading < 360):
-        heading = None
-
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE driver_state
-            SET lat = %s, lng = %s, heading = %s, speed_mps = %s,
-                last_seen = NOW(), updated_at = NOW()
-            WHERE driver_id = %s AND status IN ('online', 'on_trip')
-            RETURNING status
-            """,
-            (c[0], c[1], heading, speed, uid),
-        )
-        row = cur.fetchone()
-        if not row:
-            conn.rollback()
-            return error("You are offline.", 409)
-        status = row[0]
-        cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
-        prof = cur.fetchone()
-        if status == "online" and enforce_dues_limit(cur, uid):
-            conn.commit()
-            return error("Please pay your pending commission dues to go online.", 403)
-    conn.commit()
-
-    # Best effort: keep the surge supply index fresh (only idle drivers count as supply)
-    if prof and prof[0]:
-        try:
-            record_driver_heartbeat(
-                get_redis(), str(uid), prof[0], c[0], c[1], available=(status == "online")
-            )
-        except Exception:
-            log.exception("driver_heartbeat: supply update skipped")
-    return jsonify({"ok": True, "status": status})
+    status = save_live_location(uid, loc)
+    if status is None:
+        return error("You are offline.", 409)
+    if status == "dues":
+        return error("Please pay your pending commission dues to go online.", 403)
+    return jsonify({"ok": True})
 
 
 @app.post("/api/pricing/quote/<quote_id>/confirm")
@@ -5976,6 +5946,9 @@ def matched_driver_card(cur, trip):
     if not row:
         return None
     name, vehicle, plate, rating, phone, avatar, dlat, dlng, trips_done = row
+    live = live_get(trip["driver_id"])
+    if live:
+        dlat, dlng = live["lat"], live["lng"]
     current_drop = None
     if trip["status"] == "accepted":
         cur.execute(
@@ -8795,6 +8768,229 @@ def driver_trip_queue(conn, uid):
     resp = jsonify({"ok": True, "queued": queued})
     resp.headers["Cache-Control"] = "no-store"
     return resp
+# ===========================================================================
+# LIVE DRIVER LOCATION (WebSocket + Redis)
+# ===========================================================================
+LIVE_LOC_TTL = 60
+LIVE_DB_FLUSH_SEC = 10
+LIVE_TICKET_TTL = 30
+LIVE_FALLBACK_SEC = 6
+_live_rooms = {}  # driver_id -> set of rider ChatClient
+_live_lock = threading.Lock()
+
+
+def live_key(driver_id):
+    return f"live:loc:{driver_id}"
+
+
+def live_get(driver_id):
+    try:
+        raw = get_redis().get(live_key(driver_id))
+        if not raw:
+            return None
+        return json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    except Exception:
+        log.exception("live: redis read failed")
+        return None
+
+
+def parse_location(data):
+    if not isinstance(data, dict):
+        return None
+    coords = valid_coords(data.get("lat"), data.get("lng"))
+    if not coords:
+        return None
+    heading = pick_float(data, "heading")
+    speed = pick_float(data, "speed")
+    if heading is not None and not 0 <= heading < 360:
+        heading = None
+    if speed is not None and not (math.isfinite(speed) and 0 <= speed < 100):
+        speed = None
+    return {"lat": coords[0], "lng": coords[1], "heading": heading,
+            "speed": speed, "ts": time.time()}
+
+
+def flush_location_to_db(uid, loc):
+    """Returns the driver's status, 'dues', or None if offline."""
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE driver_state
+                SET lat = %s, lng = %s, heading = %s, speed_mps = %s,
+                    last_seen = NOW(), updated_at = NOW()
+                WHERE driver_id = %s AND status IN ('online', 'on_trip')
+                RETURNING status
+                """,
+                (loc["lat"], loc["lng"], loc["heading"], loc["speed"], uid),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return None
+            status = row[0]
+            if status == "online" and enforce_dues_limit(cur, uid):
+                conn.commit()
+                return "dues"
+            cur.execute("SELECT ride_type FROM driver_profile WHERE user_id = %s", (uid,))
+            prof = cur.fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+
+    if prof and prof[0]:
+        try:
+            record_driver_heartbeat(get_redis(), str(uid), prof[0], loc["lat"], loc["lng"],
+                                    available=(status == "online"))
+        except Exception:
+            log.exception("live: supply update skipped")
+    return status
+
+
+def live_broadcast(driver_id, loc):
+    with _live_lock:
+        clients = list(_live_rooms.get(driver_id, ()))
+    for c in clients:
+        c.last_ts = loc["ts"]
+        c.send({"type": "loc", **loc})
+
+
+def save_live_location(uid, loc):
+    pipe = get_redis().pipeline()
+    pipe.set(live_key(uid), json.dumps(loc), ex=LIVE_LOC_TTL)
+    pipe.set(f"live:flush:{uid}", "1", ex=LIVE_DB_FLUSH_SEC, nx=True)
+    _, flush_due = pipe.exec()
+
+    status = "ok"
+    if flush_due:
+        status = flush_location_to_db(uid, loc)
+        if status is None:
+            get_redis().delete(live_key(uid))
+            return None
+    live_broadcast(uid, loc)
+    return status
+
+
+def live_ticket_response(info):
+    ticket = secrets.token_urlsafe(24)
+    get_redis().set(f"live:ticket:{ticket}", json.dumps(info), ex=LIVE_TICKET_TTL)
+    base = (os.getenv("PUBLIC_API_URL") or request.host_url).rstrip("/")
+    if request.headers.get("X-Forwarded-Proto") == "https":
+        base = re.sub(r"^http:", "https:", base)
+    resp = jsonify({"ok": True, "ticket": ticket,
+                    "ws_url": re.sub(r"^http", "ws", base) + "/ws/live"})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/live/driver/ticket")
+@session_required
+def live_driver_ticket():
+    if g.session_user.get("user_type") != "driver":
+        return error("Only driver accounts can use this.", 403)
+    return live_ticket_response({"role": "driver", "uid": int(g.session_user["user_id"])})
+
+
+def live_rider_driver_id(trip_code, rider_id):
+    conn = db_connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT driver_id FROM trips WHERE trip_code = %s AND rider_id = %s "
+                "AND status IN ('accepted', 'arrived', 'in_progress')",
+                (trip_code, rider_id),
+            )
+            row = cur.fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+@app.post("/api/live/rider/<trip_code>/ticket")
+@session_required
+def live_rider_ticket(trip_code):
+    uid = int(g.session_user["user_id"])
+    driver_id = live_rider_driver_id(trip_code, uid)
+    if not driver_id:
+        return error("Live location is not available for this ride.", 404)
+    return live_ticket_response(
+        {"role": "rider", "uid": uid, "driver_id": driver_id, "trip_code": trip_code})
+
+
+def live_driver_loop(ws, uid):
+    last = 0.0
+    while True:
+        try:
+            data = json.loads(ws.receive())
+        except (ValueError, TypeError):
+            continue
+        if time.monotonic() - last < 0.7:  # flood protection
+            continue
+        loc = parse_location(data)
+        if not loc:
+            continue
+        last = time.monotonic()
+        try:
+            save_live_location(uid, loc)
+        except Exception:
+            log.exception("live: could not save location")
+
+
+def live_rider_loop(ws, info):
+    driver_id = info["driver_id"]
+    client = ChatClient(ws, "rider")
+    client.last_ts = 0.0
+    with _live_lock:
+        _live_rooms.setdefault(driver_id, set()).add(client)
+    try:
+        checked = time.monotonic()
+        first = True
+        while True:
+            # covers the first position and any missed pushes
+            if first or time.time() - client.last_ts > LIVE_FALLBACK_SEC:
+                loc = live_get(driver_id)
+                if loc and loc["ts"] > client.last_ts:
+                    client.last_ts = loc["ts"]
+                    client.send({"type": "loc", **loc})
+                first = False
+            ws.receive(timeout=2)
+            # stop tracking once the ride ends or the driver changes
+            if time.monotonic() - checked > 15:
+                checked = time.monotonic()
+                if live_rider_driver_id(info["trip_code"], info["uid"]) != driver_id:
+                    ws.close(1000, "ride over")
+                    return
+    finally:
+        with _live_lock:
+            room = _live_rooms.get(driver_id, set())
+            room.discard(client)
+            if not room:
+                _live_rooms.pop(driver_id, None)
+
+
+@sock.route("/ws/live")
+def live_socket(ws):
+    if request.headers.get("Origin") not in ALLOWED_ORIGINS:
+        return ws.close(1008, "origin not allowed")
+    try:
+        hello = json.loads(ws.receive(timeout=5) or "{}")
+        key = f"live:ticket:{hello.get('ticket')}"
+        r = get_redis()
+        raw = r.get(key)
+        if not raw or r.delete(key) != 1:  # single use
+            return ws.close(1008, "bad ticket")
+        info = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        if info["role"] == "driver":
+            live_driver_loop(ws, info["uid"])
+        else:
+            live_rider_loop(ws, info)
+    except ConnectionClosed:
+        pass
+    except Exception:
+        log.exception("live: socket error")
+
+
 init_db()
 
 if __name__ == "__main__":

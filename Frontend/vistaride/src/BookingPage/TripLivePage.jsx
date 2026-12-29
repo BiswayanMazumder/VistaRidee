@@ -7,9 +7,10 @@ import { getOverlayClasses, loadMaps } from './BookingPage'
 import TripChat from '../reusable_Components/TripChat'
 import { createMover } from './vehicleMotion'
 import TripEditSheet from './TripEditSheet'
+import { useLiveDriver } from '../reusable_Components/liveLocation'
 
 const BOOKING_PATH = '/go/home'
-const POLL_MS = 1500
+const POLL_MS = 4000
 const ROUTE_REFRESH_MS = 8000
  
 const short = (a) => (a || '').split(',')[0].trim()
@@ -185,8 +186,9 @@ const TripLivePage = () => {
   const trip = data && data.trip
   const driver = data && data.driver
   const status = data && data.status
-  const dLat = driver ? driver.lat : null
-  const dLng = driver ? driver.lng : null
+  const live = useLiveDriver(code, ['accepted', 'arrived', 'in_progress'].includes(status))
+  const dLat = driver ? (live ? live.lat : driver.lat) : null
+  const dLng = driver ? (live ? live.lng : driver.lng) : null
   const currentDrop = status === 'accepted' && driver && driver.current_drop ? driver.current_drop : null
   const cdLat = currentDrop ? currentDrop.lat : null
   const cdLng = currentDrop ? currentDrop.lng : null
