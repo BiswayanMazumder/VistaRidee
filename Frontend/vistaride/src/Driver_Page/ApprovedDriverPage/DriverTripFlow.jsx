@@ -276,6 +276,23 @@ const OfferCard = ({ offer, left, busy, acceptancePct, onAccept, onReject }) => 
   )
 }
 
+/* ---------- winter effects ---------- */
+const WinterFx = () => (
+  <div className="dtf-winter" aria-hidden="true">
+    {Array.from({ length: 22 }, (_, i) => (
+      <i
+        key={i}
+        style={{
+          left: `${(i * 37) % 100}%`,
+          fontSize: 10 + (i % 4) * 3,
+          animationDuration: `${9 + (i % 5) * 2}s`,
+          animationDelay: `-${(i * 1.7) % 15}s`,
+        }}
+      />
+    ))}
+  </div>
+)
+
 /* ---------- active trip screen ---------- */
 const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) => {
   const gps = useGps(true)
@@ -434,6 +451,8 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
         </div>
       )}
 
+      <WinterFx />
+
       <CashBadge key={trip.trip_code} trip={trip} waitingLive={liveFee} />
 
       <section className="dtf-panel">
@@ -443,27 +462,36 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
           <h2 className="dtf-headline">{headline}</h2>
           {eta && stage !== 'arrived' && <p className="dtf-eta">Arriving at {eta}</p>}
 
-          {alerts !== 'on' && (
-            <div className={`dtf-alert ${alerts === 'blocked' ? 'blocked' : ''}`} role="status">
-              <span className="dtf-alert-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24">
-                  <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0" />
-                  {alerts === 'blocked' && <path d="M3 3l18 18" />}
-                </svg>
-              </span>
-              <div className="dtf-alert-text">
-                <strong>{alerts === 'blocked' ? 'Alerts are blocked' : 'Get route change alerts'}</strong>
-                <span>
-                  {alerts === 'blocked'
+          <div className={`dtf-alert ${alerts}`} role="status">
+            <span className="dtf-alert-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0" />
+                {alerts === 'blocked' && <path d="M3 3l18 18" />}
+              </svg>
+              {alerts === 'on' && (
+                <i className="dtf-alert-tick">
+                  <svg viewBox="0 0 24 24"><path d="M5 13l4 4L19 7" /></svg>
+                </i>
+              )}
+            </span>
+            <div className="dtf-alert-text">
+              <strong>
+                {alerts === 'on' ? 'Alerts are on' : alerts === 'blocked' ? 'Alerts are blocked' : 'Alerts are off'}
+              </strong>
+              <span>
+                {alerts === 'on'
+                  ? "We'll notify you if your rider changes a stop."
+                  : alerts === 'blocked'
                     ? 'Allow notifications from the icon beside the address bar.'
-                    : 'Know when your rider changes a stop.'}
-                </span>
-              </div>
+                    : 'Turn on to hear about route changes.'}
+              </span>
+            </div>
+            {alerts !== 'on' && (
               <button type="button" onClick={() => enableNavAlerts().then(setAlerts)}>
                 {alerts === 'blocked' ? 'Check again' : 'Turn on'}
               </button>
-            </div>
-          )}
+            )}
+          </div>
 
 
 
