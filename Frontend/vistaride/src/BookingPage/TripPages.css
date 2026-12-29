@@ -312,3 +312,60 @@
 .vl-change:disabled{cursor:default}
 .vl-change em{font-style:normal;font-size:12px;font-weight:600;background:#f3f3f3;color:#000;border-radius:99px;padding:5px 10px}
 @media(max-width:600px){.te-bg{align-items:flex-end}.te-sheet{border-radius:20px 20px 0 0}}
+
+.vl-queued-banner {
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: #f6f7f9;
+  border: 1px solid #e5e7eb;
+}
+.vl-qb-track {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vl-qb-item {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.vl-qb-item:first-child::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 16px;
+  bottom: -14px;
+  width: 2px;
+  background: #d1d5db;
+}
+.vl-qb-dot {
+  width: 12px;
+  height: 12px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: #111;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 3px rgba(17, 17, 17, 0.14);
+}
+.vl-qb-dot.next {
+  background: #05944f;
+  box-shadow: none;
+}
+.vl-qb-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.vl-qb-text b {
+  font-size: 14px;
+  font-weight: 600;
+  color: #111;
+  line-height: 1.3;
+}
+.vl-qb-text span {
+  font-size: 13px;
+  color: #5e5e5e;
+  line-height: 1.35;
+}

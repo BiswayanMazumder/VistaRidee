@@ -35,6 +35,8 @@ const TripLivePage = () => {
   const driverMoverRef = useRef(null)
   const pickupMarkerRef = useRef(null)
   const dropMarkerRef = useRef(null)
+  const prevDropMarkerRef = useRef(null)
+  const prevDropLineRef = useRef(null)
   const liveLineRef = useRef(null)
   const tripLineRef = useRef(null)
   const lastRouteRef = useRef({ key: '', at: 0 })
@@ -185,6 +187,9 @@ const TripLivePage = () => {
   const status = data && data.status
   const dLat = driver ? driver.lat : null
   const dLng = driver ? driver.lng : null
+  const currentDrop = status === 'accepted' && driver && driver.current_drop ? driver.current_drop : null
+  const cdLat = currentDrop ? currentDrop.lat : null
+  const cdLng = currentDrop ? currentDrop.lng : null
   const tripKey = trip ? [trip.pickup.lat, trip.pickup.lng, trip.drop.lat, trip.drop.lng].join(',') : ''
   const waiting = trip && trip.waiting
   const [waitSec, setWaitSec] = useState(0)
@@ -284,10 +289,35 @@ const TripLivePage = () => {
       return res.routes && res.routes.length ? res.routes[0].overview_path : []
     }
 
+    if (cdLat != null && cdLng != null) {
+      const cdPos = { lat: cdLat, lng: cdLng }
+      if (!prevDropMarkerRef.current) {
+        prevDropMarkerRef.current = new g.Marker({
+          position: cdPos,
+          map,
+          title: 'Completing a trip nearby',
+          icon: {
+            path: g.SymbolPath.CIRCLE,
+            scale: 7,
+            fillColor: '#111111',
+            fillOpacity: 1,
+            strokeColor: '#ffffff',
+            strokeWeight: 2.5,
+          },
+        })
+      } else {
+        prevDropMarkerRef.current.setPosition(cdPos)
+      }
+    } else if (prevDropMarkerRef.current) {
+      prevDropMarkerRef.current.setMap(null)
+      prevDropMarkerRef.current = null
+    }
+
+    const routeKey = `${status}:${cdLat != null ? 1 : 0}`
     const now = Date.now()
     const last = lastRouteRef.current
-    if (last.key === status && now - last.at < ROUTE_REFRESH_MS) return
-    lastRouteRef.current = { key: status, at: now }
+    if (last.key === routeKey && now - last.at < ROUTE_REFRESH_MS) return
+    lastRouteRef.current = { key: routeKey, at: now }
 
     const draw = async () => {
       try {
@@ -296,11 +326,20 @@ const TripLivePage = () => {
         if (status === 'in_progress') {
           focus = await getPath(from, drop)
           setLine(liveLineRef, focus, '#000000', false)
+          setLine(prevDropLineRef, [], '', false)
           setLine(tripLineRef, [], '', false)
+        } else if (status === 'accepted' && cdLat != null && cdLng != null) {
+          const cdPos = { lat: cdLat, lng: cdLng }
+          const [leg1, leg2] = await Promise.all([getPath(from, cdPos), getPath(cdPos, pickup)])
+          setLine(prevDropLineRef, leg1, '#6b7280', false)
+          setLine(liveLineRef, leg2, '#276ef1', false)
+          focus = [...leg1, ...leg2]
         } else if (status === 'accepted') {
+          setLine(prevDropLineRef, [], '', false)
           focus = await getPath(from, pickup)
           setLine(liveLineRef, focus, '#276ef1', false)
         } else {
+          setLine(prevDropLineRef, [], '', false)
           setLine(liveLineRef, [], '', false)
           focus = [pickup]
         }
@@ -308,9 +347,9 @@ const TripLivePage = () => {
           setLine(tripLineRef, await getPath(pickup, drop), '#276ef1', true)
         }
         focusRef.current = focus
-        if (fittedRef.current !== status && focus.length) {
+        if (fittedRef.current !== routeKey && focus.length) {
           fitMap(focus)
-          fittedRef.current = status
+          fittedRef.current = routeKey
         }
       } catch (e) {
         console.error('Route error:', e)
@@ -318,12 +357,12 @@ const TripLivePage = () => {
     }
     draw()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mapReady, tripKey, status, dLat, dLng])
+  }, [mapReady, tripKey, status, dLat, dLng, cdLat, cdLng])
 
   useEffect(() => {
     return () => {
       driverMoverRef.current?.stop()
-      ;[driverMarkerRef, pickupMarkerRef, dropMarkerRef, liveLineRef, tripLineRef].forEach((r) => {
+      ;[driverMarkerRef, pickupMarkerRef, dropMarkerRef, prevDropMarkerRef, prevDropLineRef, liveLineRef, tripLineRef].forEach((r) => {
         if (r.current) r.current.setMap(null)
       })
     }
@@ -394,6 +433,10 @@ const TripLivePage = () => {
     headline = 'Finding you a new driver'
     sub = 'Hang tight, this usually takes less than a minute.'
     badge = 'Searching'
+  } else if (status === 'accepted' && currentDrop) {
+    headline = driver && driver.eta_min != null ? 'Arriving in ' + driver.eta_min + ' min' : 'Driver finishing a nearby trip'
+    sub = 'Completing a drop-off nearby before heading to you'
+    badge = 'Completing nearby trip'
   } else if (status === 'accepted') {
     headline = driver && driver.eta_min != null ? 'Driver arriving in ' + driver.eta_min + ' min' : 'Driver is on the way'
     sub = (driver && driver.distance_km != null ? driver.distance_km + ' km away • ' : '') + 'Arriving soon at ' + short(trip && trip.pickup.address)
@@ -459,6 +502,27 @@ const TripLivePage = () => {
               )}
 
               {notice && <div className="vl-notice" role="status">{notice}</div>}
+
+              {currentDrop && (
+                <div className="vl-queued-banner" role="status">
+                  <div className="vl-qb-track">
+                    <div className="vl-qb-item active">
+                      <span className="vl-qb-dot" />
+                      <div className="vl-qb-text">
+                        <b>Dropping off current rider</b>
+                        <span>{short(currentDrop.address)}{currentDrop.eta_min != null ? ` · ~${currentDrop.eta_min} min` : ''}</span>
+                      </div>
+                    </div>
+                    <div className="vl-qb-item">
+                      <span className="vl-qb-dot next" />
+                      <div className="vl-qb-text">
+                        <b>Heading to your pickup</b>
+                        <span>{short(trip && trip.pickup.address)}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {status === 'arrived' && waiting && (
                 <div className={freeLeft > 0 ? 'vl-wait' : 'vl-wait paid'} role="timer">

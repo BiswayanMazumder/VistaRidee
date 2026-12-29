@@ -1832,3 +1832,66 @@
   .dtf-panel { top: 8px; bottom: 8px; left: 8px; right: auto; width: 320px; max-height: none; border-radius: 18px; }
   .dov-paybanner { left: auto; right: 8px; transform: none; }
 }
+
+.dtf-backdrop-queued {
+  z-index: 80;
+  background: rgba(17, 17, 17, 0.35);
+  backdrop-filter: blur(2px);
+}
+.dtf-queued-card {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: #f6f7f9;
+  border: 1px solid #e5e7eb;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dtf-queued-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.dtf-queued-badge {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #111;
+  color: #fff;
+}
+.dtf-queued-head strong {
+  font-size: 16px;
+  font-weight: 700;
+  color: #111;
+}
+.dtf-queued-rider {
+  display: flex;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #111;
+}
+.dtf-queued-addr {
+  margin: 0;
+  font-size: 13px;
+  color: #4b5563;
+  line-height: 1.4;
+}
+.dtf-queued-cancel {
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #b42318;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dtf-queued-cancel:hover {
+  text-decoration: underline;
+}

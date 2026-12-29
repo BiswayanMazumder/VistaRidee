@@ -103,6 +103,7 @@ DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9\-_]{8,64}$")
 DISPATCH_BROADCAST_RADIUS_KM = float(os.getenv("DISPATCH_BROADCAST_RADIUS_KM") or "2")
 DISPATCH_RADIUS_STEP_KM = float(os.getenv("DISPATCH_RADIUS_STEP_KM") or "1")
 DISPATCH_MAX_BROADCAST = int(os.getenv("DISPATCH_MAX_BROADCAST") or "10")
+QUEUED_DISPATCH_MAX_REM_KM = float(os.getenv("QUEUED_DISPATCH_MAX_REM_KM") or "40.0")
 _rate_lock = threading.Lock()
 _pool = ThreadPoolExecutor(max_workers=8)
 _push_pool = ThreadPoolExecutor(max_workers=2)
@@ -5493,30 +5494,50 @@ ROAD_FACTOR = 1.3  # straight-line km -> approximate road km
 
 
 def live_supply_by_type(conn, lat, lng, radius_km):
-    """Returns {ride_type: [distance_km, ...]} sorted nearest first, for fresh online drivers."""
     lat_delta = radius_km / 111.32
     lng_delta = radius_km / (111.32 * max(math.cos(math.radians(lat)), 0.01))
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT ds.lat, ds.lng, COALESCE(dp.ride_type, 'go')
+            SELECT ds.lat, ds.lng, COALESCE(dp.ride_type, 'go'), 0.0
             FROM driver_state ds
             LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
             WHERE ds.status = 'online'
               AND ds.lat BETWEEN %s AND %s
               AND ds.lng BETWEEN %s AND %s
+            UNION ALL
+            SELECT t.drop_lat, t.drop_lng, COALESCE(dp.ride_type, 'go'),
+                   CASE WHEN ds.lat IS NOT NULL AND ds.lng IS NOT NULL
+                        THEN SQRT(POWER((ds.lat - t.drop_lat) * 111.32, 2) + POWER((ds.lng - t.drop_lng) * 111.32 * COS(RADIANS(t.drop_lat)), 2))
+                        ELSE 0.0 END
+            FROM driver_state ds
+            JOIN trips t ON t.driver_id = ds.driver_id AND t.status = 'in_progress'
+            LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
+            WHERE ds.status = 'on_trip'
+              AND t.drop_lat BETWEEN %s AND %s
+              AND t.drop_lng BETWEEN %s AND %s
+              AND NOT EXISTS (
+                    SELECT 1 FROM trips q
+                    WHERE q.driver_id = ds.driver_id AND q.id <> t.id
+                      AND q.status IN ('accepted', 'arrived')
+              )
             LIMIT 500
             """,
-            (lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta),
+            (
+                lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta,
+                lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta,
+            ),
         )
         rows = cur.fetchall()
     out = {}
-    for dlat, dlng, ride_type in rows:
+    for dlat, dlng, ride_type, rem_km in rows:
         if dlat is None or dlng is None:
+            continue
+        if float(rem_km or 0) > QUEUED_DISPATCH_MAX_REM_KM:
             continue
         dist = haversine_km(lat, lng, dlat, dlng)
         if dist <= radius_km:
-            out.setdefault(ride_type, []).append(dist)
+            out.setdefault(ride_type, []).append(dist + float(rem_km or 0))
     for v in out.values():
         v.sort()
     return out
@@ -5755,7 +5776,6 @@ def enforce_dues_limit(cur, uid):
             log.exception("dues limit: supply removal skipped")
     return True
 def dispatch_candidates(cur, trip):
-    """Online, fresh, same-type, idle drivers inside the hex rings, nearest ring first."""
     lat, lng = trip["pickup_lat"], trip["pickup_lng"]
     pickup_cell = latlng_to_cell(lat, lng)
     radius_km = DISPATCH_MAX_RINGS * H3_RING_KM + 0.5
@@ -5763,7 +5783,7 @@ def dispatch_candidates(cur, trip):
     lng_delta = radius_km / (111.32 * max(math.cos(math.radians(lat)), 0.01))
     cur.execute(
         """
-        SELECT ds.driver_id, ds.lat, ds.lng
+        SELECT ds.driver_id, ds.lat, ds.lng, ds.lat, ds.lng, FALSE
         FROM driver_state ds
         LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
         WHERE ds.status = 'online'
@@ -5777,25 +5797,55 @@ def dispatch_candidates(cur, trip):
           AND NOT EXISTS (
                 SELECT 1 FROM trip_offers o2
                 WHERE o2.trip_id = %s AND o2.driver_id = ds.driver_id)
-                  AND (SELECT COALESCE(SUM(w.amount), 0) FROM wallet_ledger w
+          AND (SELECT COALESCE(SUM(w.amount), 0) FROM wallet_ledger w
+                WHERE w.driver_id = ds.driver_id) >= -%s
+        UNION ALL
+        SELECT ds.driver_id, ds.lat, ds.lng, ct.drop_lat, ct.drop_lng, TRUE
+        FROM driver_state ds
+        JOIN trips ct ON ct.driver_id = ds.driver_id AND ct.status = 'in_progress'
+        LEFT JOIN driver_profile dp ON dp.user_id = ds.driver_id
+        WHERE ds.status = 'on_trip'
+          AND COALESCE(dp.ride_type, 'go') = %s
+          AND ds.last_seen > NOW() - make_interval(secs => %s)
+          AND ct.drop_lat BETWEEN %s AND %s
+          AND ct.drop_lng BETWEEN %s AND %s
+          AND NOT EXISTS (
+                SELECT 1 FROM trips qt
+                WHERE qt.driver_id = ds.driver_id AND qt.id <> ct.id
+                  AND qt.status IN ('accepted', 'arrived'))
+          AND NOT EXISTS (
+                SELECT 1 FROM trip_offers o
+                WHERE o.driver_id = ds.driver_id AND o.status = 'pending' AND o.expires_at > NOW())
+          AND NOT EXISTS (
+                SELECT 1 FROM trip_offers o2
+                WHERE o2.trip_id = %s AND o2.driver_id = ds.driver_id)
+          AND (SELECT COALESCE(SUM(w.amount), 0) FROM wallet_ledger w
                 WHERE w.driver_id = ds.driver_id) >= -%s
         LIMIT 300
         """,
-        (trip["ride_type"], float(DISPATCH_STALE_SEC),
-        lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta, trip["id"],
-         DRIVER_MAX_DUES),
+        (
+            trip["ride_type"], float(DISPATCH_STALE_SEC),
+            lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta,
+            trip["id"], DRIVER_MAX_DUES,
+            trip["ride_type"], float(DISPATCH_STALE_SEC),
+            lat - lat_delta, lat + lat_delta, lng - lng_delta, lng + lng_delta,
+            trip["id"], DRIVER_MAX_DUES,
+        ),
     )
     out = []
-    for driver_id, dlat, dlng in cur.fetchall():
-        if dlat is None or dlng is None:
+    for driver_id, dlat, dlng, ref_lat, ref_lng, is_queued in cur.fetchall():
+        if dlat is None or dlng is None or ref_lat is None or ref_lng is None:
             continue
-        dist = haversine_km(lat, lng, dlat, dlng)
-        ring = h3_ring_distance(pickup_cell, latlng_to_cell(dlat, dlng))
+        rem_km = haversine_km(dlat, dlng, ref_lat, ref_lng) if is_queued else 0.0
+        if is_queued and rem_km > QUEUED_DISPATCH_MAX_REM_KM:
+            continue
+        pickup_dist = haversine_km(lat, lng, ref_lat, ref_lng)
+        ring = h3_ring_distance(pickup_cell, latlng_to_cell(ref_lat, ref_lng))
         if ring is None:
-            ring = int(dist // H3_RING_KM)
+            ring = int(pickup_dist // H3_RING_KM)
         if ring > DISPATCH_MAX_RINGS:
             continue
-        out.append((ring, dist, driver_id))
+        out.append((ring, pickup_dist + rem_km, driver_id))
     out.sort(key=lambda x: (x[0], x[1]))
     return out
 
@@ -5923,10 +5973,41 @@ def matched_driver_card(cur, trip):
     if not row:
         return None
     name, vehicle, plate, rating, phone, avatar, dlat, dlng, trips_done = row
+    current_drop = None
+    if trip["status"] == "accepted":
+        cur.execute(
+            """
+            SELECT drop_address, drop_lat, drop_lng
+            FROM trips
+            WHERE driver_id = %s AND status = 'in_progress' AND id <> %s
+            ORDER BY started_at ASC NULLS LAST LIMIT 1
+            """,
+            (trip["driver_id"], trip["id"]),
+        )
+        cd = cur.fetchone()
+        if cd:
+            cd_eta = None
+            cd_dist = None
+            if dlat is not None and dlng is not None:
+                cd_dist = haversine_km(dlat, dlng, cd[1], cd[2])
+                cd_eta = pickup_eta_from_distance(trip["ride_type"], cd_dist, 1.0)
+            current_drop = {
+                "address": cd[0],
+                "lat": cd[1],
+                "lng": cd[2],
+                "eta_min": cd_eta,
+                "distance_km": round(cd_dist, 2) if cd_dist is not None else None,
+            }
     eta, dist = None, None
     if dlat is not None and dlng is not None:
-        dist = haversine_km(trip["pickup_lat"], trip["pickup_lng"], dlat, dlng)
-        eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
+        if current_drop:
+            leg1 = haversine_km(dlat, dlng, current_drop["lat"], current_drop["lng"])
+            leg2 = haversine_km(current_drop["lat"], current_drop["lng"], trip["pickup_lat"], trip["pickup_lng"])
+            dist = leg1 + leg2
+            eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
+        else:
+            dist = haversine_km(trip["pickup_lat"], trip["pickup_lng"], dlat, dlng)
+            eta = pickup_eta_from_distance(trip["ride_type"], dist, 1.0)
     cur.execute("SELECT image_url FROM ride_types WHERE slug = %s", (trip["ride_type"],))
     type_row = cur.fetchone()
     return {
@@ -5943,6 +6024,7 @@ def matched_driver_card(cur, trip):
         "distance_km": round(dist, 2) if dist is not None else None,
         "lat": dlat,
         "lng": dlng,
+        "current_drop": current_drop,
     }
 
 
@@ -6301,7 +6383,27 @@ def driver_offer_accept(conn, uid, offer_id):
             return error("Offer not found.", 404)
         trip_id = row[0]
 
-        # Atomic claim: only one driver can flip requested -> accepted
+        cur.execute(
+            "SELECT status, lat, lng FROM driver_state WHERE driver_id = %s FOR UPDATE",
+            (uid,),
+        )
+        ds = cur.fetchone()
+        if not ds or ds[0] not in ("online", "on_trip"):
+            conn.rollback()
+            return error("Go online to accept rides.", 409)
+        dstatus, dlat, dlng = ds
+        queued = False
+        if dstatus == "on_trip":
+            cur.execute(
+                "SELECT status FROM trips WHERE driver_id = %s AND status IN ('accepted', 'arrived', 'in_progress')",
+                (uid,),
+            )
+            active_statuses = [r[0] for r in cur.fetchall()]
+            if active_statuses != ["in_progress"]:
+                conn.rollback()
+                return error("You already have an upcoming trip.", 409)
+            queued = True
+
         cur.execute(
             "UPDATE trips SET status = 'accepted', driver_id = %s, accepted_at = NOW() "
             "WHERE id = %s AND status = 'requested' RETURNING ride_type",
@@ -6313,29 +6415,23 @@ def driver_offer_accept(conn, uid, offer_id):
             return error("Another driver already accepted this ride.", 409)
         ride_type = claimed[0]
 
-        # My own offer must still be live
         cur.execute(
             "UPDATE trip_offers SET status = 'accepted', responded_at = NOW() "
             "WHERE id = %s AND driver_id = %s AND status = 'pending' AND expires_at > NOW() RETURNING id",
             (offer_id, uid),
         )
         if not cur.fetchone():
-            conn.rollback()  # also undoes the claim above
+            conn.rollback()
             return error("This ride request is no longer available.", 409)
 
-        cur.execute(
-            "UPDATE driver_state SET status = 'on_trip', updated_at = NOW() "
-            "WHERE driver_id = %s AND status = 'online' RETURNING lat, lng",
-            (uid,),
-        )
-        pos = cur.fetchone()
-        if not pos:
-            conn.rollback()
-            return error("Go online to accept rides.", 409)
+        if dstatus == "online":
+            cur.execute(
+                "UPDATE driver_state SET status = 'on_trip', updated_at = NOW() WHERE driver_id = %s",
+                (uid,),
+            )
 
         cur.execute("UPDATE trips SET vehicle_id = %s WHERE id = %s", (driver_vehicle_id(cur, uid), trip_id))
 
-        # Withdraw the offer from every other driver
         cur.execute(
             "UPDATE trip_offers SET status = 'taken', responded_at = NOW() "
             "WHERE trip_id = %s AND id <> %s AND status = 'pending'",
@@ -6343,12 +6439,12 @@ def driver_offer_accept(conn, uid, offer_id):
         )
     conn.commit()
     invalidate_driver_overview(uid)
-    if pos[0] is not None:
+    if dlat is not None and not queued:
         try:
-            record_driver_heartbeat(get_redis(), str(uid), ride_type, pos[0], pos[1], available=False)
+            record_driver_heartbeat(get_redis(), str(uid), ride_type, dlat, dlng, available=False)
         except Exception:
             log.exception("offer_accept: supply update skipped")
-    return jsonify({"ok": True, "status": "accepted"})
+    return jsonify({"ok": True, "status": "accepted", "queued": queued})
 
 
 @app.post("/api/driver/offers/<int:offer_id>/reject")
@@ -6409,7 +6505,9 @@ def driver_active_trip(cur, uid):
         LEFT JOIN ride_types rt ON rt.slug = t.ride_type
         LEFT JOIN driver_state ds ON ds.driver_id = t.driver_id
         WHERE t.driver_id = %s AND t.status IN ('accepted', 'arrived', 'in_progress')
-        ORDER BY t.accepted_at DESC NULLS LAST LIMIT 1
+        ORDER BY CASE t.status WHEN 'in_progress' THEN 1 WHEN 'arrived' THEN 2 ELSE 3 END,
+                 t.accepted_at ASC NULLS LAST
+        LIMIT 1
         """,
         (uid,),
     )
@@ -6431,6 +6529,7 @@ def driver_active_trip(cur, uid):
         "payment_method": r[20],
         "collect_cash": money(r[21]) if r[20] == "cash" else money(waiting["fee"] + float(r[22])),
     }
+    
 
 
 def _free_driver(cur, uid):
@@ -8639,7 +8738,45 @@ def send_location_push(driver_id, field, address, lat, lng, navigate):
     except Exception:
         log.exception("push: location alert failed")
 
-
+@app.get("/api/driver/trip/queue")
+@driver_only
+def driver_trip_queue(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT t.trip_code, t.pickup_address, t.pickup_lat, t.pickup_lng,
+                   t.drop_address, t.drop_lat, t.drop_lng, t.distance_km,
+                   t.driver_payout, rt.name, ru.username,
+                   (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = t.rider_id)
+            FROM trips t
+            JOIN app_users ru ON ru.id = t.rider_id
+            LEFT JOIN ride_types rt ON rt.slug = t.ride_type
+            WHERE t.driver_id = %s AND t.status = 'accepted'
+              AND EXISTS (
+                  SELECT 1 FROM trips c
+                  WHERE c.driver_id = %s AND c.status = 'in_progress' AND c.id <> t.id
+              )
+            ORDER BY t.accepted_at ASC NULLS LAST
+            LIMIT 1
+            """,
+            (uid, uid),
+        )
+        r = cur.fetchone()
+    queued = None
+    if r:
+        queued = {
+            "trip_code": r[0],
+            "pickup": {"address": r[1], "lat": r[2], "lng": r[3]},
+            "drop": {"address": r[4], "lat": r[5], "lng": r[6]},
+            "distance_km": money(r[7]),
+            "payout": money(r[8]),
+            "ride_name": r[9] or "",
+            "rider_name": r[10],
+            "rider_rating": float(r[11]) if r[11] is not None else None,
+        }
+    resp = jsonify({"ok": True, "queued": queued})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 init_db()
 
 if __name__ == "__main__":

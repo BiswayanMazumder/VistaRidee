@@ -205,7 +205,7 @@ const SwipeButton = ({ label, onDone, disabled }) => {
 }
 
 /* ---------- incoming request popup ---------- */
-const OfferCard = ({ offer, left, busy, acceptancePct, onAccept, onReject }) => {
+const OfferCard = ({ offer, left, busy, acceptancePct, onAccept, onReject, isQueuedOffer = false }) => {
   const pickup = useMemo(() => ({ lat: offer.pickup_lat, lng: offer.pickup_lng }), [offer.pickup_lat, offer.pickup_lng])
   const drop = useMemo(() => ({ lat: offer.drop_lat, lng: offer.drop_lng }), [offer.drop_lat, offer.drop_lng])
   const route = useRoute(pickup, drop, 0)
@@ -213,11 +213,11 @@ const OfferCard = ({ offer, left, busy, acceptancePct, onAccept, onReject }) => 
   const C = 2 * Math.PI * 19
 
   return (
-    <div className="dtf-backdrop" role="dialog" aria-modal="true" aria-label="Incoming ride request">
+    <div className={`dtf-backdrop ${isQueuedOffer ? 'dtf-backdrop-queued' : ''}`} role="dialog" aria-modal="true" aria-label={isQueuedOffer ? 'Next trip request' : 'Incoming ride request'}>
       <div className="dtf-offer">
         <div className="dtf-offer-head">
           <span className="dtf-live" />
-          <h2>Incoming ride request</h2>
+          <h2>{isQueuedOffer ? 'Next trip near dropoff' : 'Incoming ride request'}</h2>
           {offer.ride_name && <span className="dtf-type">{offer.ride_name}</span>}
           <div className="dtf-ring" aria-label={`${left} seconds left`}>
             <svg viewBox="0 0 44 44">
@@ -294,7 +294,7 @@ const WinterFx = () => (
 )
 
 /* ---------- active trip screen ---------- */
-const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) => {
+const ActiveTrip = ({ trip, queuedTrip, busy, onArrived, onStart, onComplete, onCancel, onCancelQueued }) => {
   const gps = useGps(true)
   const [otp, setOtp] = useState('')
   const [otpError, setOtpError] = useState('')
@@ -539,6 +539,23 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
               </span>
             </li>
           </ul>
+
+          {queuedTrip && (
+            <div className="dtf-queued-card" role="region" aria-label="Up next trip">
+              <div className="dtf-queued-head">
+                <span className="dtf-queued-badge">UP NEXT</span>
+                <strong>{money(queuedTrip.payout)}</strong>
+              </div>
+              <div className="dtf-queued-rider">
+                <span>{queuedTrip.rider_name}</span>
+                {queuedTrip.rider_rating != null && <span>• {queuedTrip.rider_rating.toFixed(1)} ★</span>}
+              </div>
+              <p className="dtf-queued-addr">Pickup: {queuedTrip.pickup.address}</p>
+              <button type="button" className="dtf-queued-cancel" disabled={busy} onClick={() => onCancelQueued(queuedTrip.trip_code)}>
+                Cancel next trip
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="dtf-panel-foot">
@@ -603,6 +620,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
   const [offer, setOffer] = useState(null)
   const [left, setLeft] = useState(0)
   const [trip, setTrip] = useState(null)
+  const [queuedTrip, setQueuedTrip] = useState(null)
   const [summary, setSummary] = useState(null)
   const [busy, setBusy] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
@@ -636,7 +654,14 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
       }
       tripRef.current = next
       setTrip(next)
-      if (next) {
+      let q = null
+      if (next && next.status === 'in_progress') {
+        const qRes = await api('/api/driver/trip/queue')
+        if (!alive.current) return
+        q = qRes.queued || null
+      }
+      setQueuedTrip(q)
+      if (next && (next.status !== 'in_progress' || q)) {
         setOffer(null)
         return
       }
@@ -666,6 +691,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     if (!online) {
       setOffer(null)
       setTrip(null)
+      setQueuedTrip(null)
       tripRef.current = null
       offerId.current = null
       return undefined
@@ -705,16 +731,37 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     enableNavAlerts()
     setBusy(true)
     try {
-      await api(`/api/driver/offers/${offer.id}/accept`, { method: 'POST', body: {} })
+      const res = await api(`/api/driver/offers/${offer.id}/accept`, { method: 'POST', body: {} })
       setOffer(null)
       setStatusEvent('on_trip')
-      const t = await api('/api/driver/trip/active')
-      tripRef.current = t.trip || null
-      setTrip(t.trip || null)
+      if (res.queued) {
+        const qRes = await api('/api/driver/trip/queue')
+        setQueuedTrip(qRes.queued || null)
+        cb.current.onNotice('Next trip added to your queue.')
+      } else {
+        const t = await api('/api/driver/trip/active')
+        tripRef.current = t.trip || null
+        setTrip(t.trip || null)
+      }
       cb.current.onChange()
     } catch (e) {
       cb.current.onNotice(e.message || 'Could not accept this ride.')
       setOffer(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const cancelQueued = async (code) => {
+    if (!code || busy) return
+    setBusy(true)
+    try {
+      await api(`/api/driver/trip/${code}/cancel`, { method: 'POST', body: {} })
+      setQueuedTrip(null)
+      cb.current.onNotice('Queued trip cancelled.')
+      cb.current.onChange()
+    } catch (e) {
+      cb.current.onNotice(e.message || 'Could not cancel queued trip.')
     } finally {
       setBusy(false)
     }
@@ -772,10 +819,13 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     setBusy(true)
     try {
       const r = await tripAction('complete')
-      tripRef.current = null
-      setTrip(null)
+      const nextRes = await api('/api/driver/trip/active')
+      const nextTrip = nextRes.trip || null
+      tripRef.current = nextTrip
+      setTrip(nextTrip)
+      setQueuedTrip(null)
       setSummary(r.summary)
-      setStatusEvent('online')
+      setStatusEvent(nextTrip ? 'on_trip' : 'online')
       cb.current.onChange()
     } catch (e) {
       cb.current.onNotice(e.message)
@@ -805,8 +855,8 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
   return (
     <>
       {trip && (
-        <ActiveTrip trip={trip} busy={busy} onArrived={arrived} onStart={startTrip}
-          onComplete={complete} onCancel={() => setConfirmCancel(true)} />
+        <ActiveTrip trip={trip} queuedTrip={queuedTrip} busy={busy} onArrived={arrived} onStart={startTrip}
+          onComplete={complete} onCancel={() => setConfirmCancel(true)} onCancelQueued={cancelQueued} />
       )}
 
       {trip && confirmCancel && (
@@ -829,9 +879,9 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
         </div>
       )}
 
-      {!trip && offer && left > 0 && (
+      {(!trip || (trip.status === 'in_progress' && !queuedTrip)) && offer && left > 0 && (
         <OfferCard offer={offer} left={left} busy={busy} acceptancePct={acceptancePct}
-          onAccept={accept} onReject={reject} />
+          onAccept={accept} onReject={reject} isQueuedOffer={!!trip} />
       )}
 
       {summary && (
