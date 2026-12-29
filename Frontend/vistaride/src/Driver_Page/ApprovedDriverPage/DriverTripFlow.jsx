@@ -618,7 +618,7 @@ const ActiveTrip = ({ trip, queuedTrip, busy, onArrived, onStart, onComplete, on
 
 /* ---------- main component ---------- */
 const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
-  useDriverLocationSender(online)
+  useDriverLocationSender(false)
   const [offer, setOffer] = useState(null)
   const [left, setLeft] = useState(0)
   const [trip, setTrip] = useState(null)
