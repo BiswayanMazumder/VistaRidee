@@ -285,7 +285,9 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
   const [alerts, setAlerts] = useState('off')
 
   useEffect(() => {
-    if (window.Notification && Notification.permission === 'granted') enableNavAlerts().then(setAlerts)
+    if (!window.Notification) return
+    if (Notification.permission === 'granted') enableNavAlerts().then(setAlerts)
+    else if (Notification.permission === 'denied') setAlerts('blocked')
   }, [])
 
   useEffect(() => {
@@ -439,15 +441,29 @@ const ActiveTrip = ({ trip, busy, onArrived, onStart, onComplete, onCancel }) =>
 
         <div className="dtf-panel-body">
           <h2 className="dtf-headline">{headline}</h2>
+          {eta && stage !== 'arrived' && <p className="dtf-eta">Arriving at {eta}</p>}
+
           {alerts !== 'on' && (
-            <div className="dtf-note">
-              {alerts === 'blocked'
-                ? 'Notifications are blocked. Allow them in browser settings. '
-                : 'Turn on alerts to hear about route changes. '}
-              <button type="button" onClick={() => enableNavAlerts().then(setAlerts)}>Turn on alerts</button>
+            <div className={`dtf-alert ${alerts === 'blocked' ? 'blocked' : ''}`} role="status">
+              <span className="dtf-alert-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24">
+                  <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10.3 21a1.9 1.9 0 0 0 3.4 0" />
+                  {alerts === 'blocked' && <path d="M3 3l18 18" />}
+                </svg>
+              </span>
+              <div className="dtf-alert-text">
+                <strong>{alerts === 'blocked' ? 'Alerts are blocked' : 'Get route change alerts'}</strong>
+                <span>
+                  {alerts === 'blocked'
+                    ? 'Allow notifications from the icon beside the address bar.'
+                    : 'Know when your rider changes a stop.'}
+                </span>
+              </div>
+              <button type="button" onClick={() => enableNavAlerts().then(setAlerts)}>
+                {alerts === 'blocked' ? 'Check again' : 'Turn on'}
+              </button>
             </div>
           )}
-          {eta && stage !== 'arrived' && <p className="dtf-eta">Arriving at {eta}</p>}
 
 
 
