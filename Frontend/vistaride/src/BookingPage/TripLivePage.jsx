@@ -8,6 +8,8 @@ import TripChat from '../reusable_Components/TripChat'
 import { createMover } from './vehicleMotion'
 import TripEditSheet from './TripEditSheet'
 import { useLiveDriver } from '../reusable_Components/liveLocation'
+import { RecordingTime, useTripRecorder } from '../reusable_Components/TripRecorder'
+import TripRecordings from '../reusable_Components/TripRecordings'
 
 const BOOKING_PATH = '/go/home'
 const POLL_MS = 4000
@@ -27,6 +29,9 @@ const TripLivePage = () => {
   const [cancelling, setCancelling] = useState(false)
   const [showSafety, setShowSafety] = useState(false)
   const [editing, setEditing] = useState(null)
+  const recorder = useTripRecorder()
+  const recording = recorder.status === 'recording'
+  const canRecord = recorder.code === code
 
   const [mapReady, setMapReady] = useState(false)
 
@@ -464,6 +469,11 @@ const TripLivePage = () => {
               Recenter
             </button>
           )}
+          {recording && !ended && (
+            <button className="vr-rec-pill" onClick={() => setShowSafety(true)}>
+              <i className="vr-dot" /> Recording <RecordingTime since={recorder.startedAt} />
+            </button>
+          )}
         </div>
 
         <section className="vl-sheet">
@@ -586,18 +596,13 @@ const TripLivePage = () => {
 
               <div className="vl-actions">
                 <button onClick={shareTrip} disabled={!driver}>Share trip</button>
-                <button onClick={() => setShowSafety((s) => !s)} aria-expanded={showSafety}>Safety</button>
+                <button onClick={() => setShowSafety(true)} aria-haspopup="dialog">
+                  <span>{recording && <i className="vr-dot" />} Safety</span>
+                </button>
                 <a className="vl-sos" href="tel:112">SOS 112</a>
               </div>
 
-              {showSafety && (
-                <ul className="vl-safety">
-                  <li>Check the number plate and driver photo before you get in.</li>
-                  <li>Only share your PIN once you have verified the driver.</li>
-                  <li>Share your trip so someone you trust knows where you are.</li>
-                  <li>In an emergency, tap SOS to call 112.</li>
-                </ul>
-              )}
+
 
               {trip && (
                 <div className="vl-card">
@@ -659,6 +664,51 @@ const TripLivePage = () => {
             setNotice(message)
           }}
         />
+      )}
+
+      {showSafety && !ended && (
+        <div className="vt-modal-bg" onClick={() => setShowSafety(false)}>
+          <div className="vt-modal vr-safety-modal" role="dialog" aria-modal="true" aria-label="Safety" onClick={(e) => e.stopPropagation()}>
+            <h2>Safety</h2>
+
+            <div className={recording ? 'vr-rec-box on' : 'vr-rec-box'}>
+              <b>
+                {recording ? (
+                  <>
+                    <i className="vr-dot" /> Recording <RecordingTime since={recorder.startedAt} />
+                  </>
+                ) : 'Record trip audio'}
+              </b>
+              <span>
+                {!canRecord
+                  ? 'Available once your trip starts.'
+                  : recorder.status === 'blocked'
+                    ? 'Microphone access is blocked. Allow it in your browser settings, then try again.'
+                    : recording
+                      ? 'Keep Vistaride open and your screen on.'
+                      : 'Tell everyone in the vehicle before you start.'}
+              </span>
+              {recording && recorder.note && <span>{recorder.note}</span>}
+              <button
+                className={recording ? 'vt-btn-light vt-danger' : 'vt-btn-black'}
+                onClick={recording ? recorder.stopRecording : recorder.startRecording}
+                disabled={!canRecord || recorder.status === 'starting'}
+              >
+                {recording ? 'Stop recording' : recorder.status === 'starting' ? 'Starting…' : 'Start recording'}
+              </button>
+            </div>
+
+            {canRecord && <TripRecordings code={code} base="/api/trips" />}
+
+            <ul className="vl-safety">
+              <li>Check the number plate and driver photo before you get in.</li>
+              <li>Only share your PIN once you have verified the driver.</li>
+              <li>Share your trip so someone you trust knows where you are.</li>
+              <li>In an emergency, tap SOS to call 112.</li>
+            </ul>
+            <button className="vt-btn-light" onClick={() => setShowSafety(false)}>Close</button>
+          </div>
+        </div>
       )}
 
       {showCancel && (

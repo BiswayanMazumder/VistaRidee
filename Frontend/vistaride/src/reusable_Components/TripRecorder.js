@@ -1,9 +1,24 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { apiGet, apiPost, apiRequest, getSession } from '../Components/StateTransfer'
+import '../BookingPage/TripPages.css'
 
 const POLL_MS = 5000
 const PART_MS = 30000
-const CONSENT_KEY = 'vr_audio_consent'
+const REC_KEY = 'vr_recording_trip'
+const RecorderContext = createContext(null)
+
+export const useTripRecorder = () => useContext(RecorderContext)
+
+export const RecordingTime = ({ since }) => {
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [])
+  const s = Math.max(Math.floor((now - since) / 1000), 0)
+  return <>{Math.floor(s / 60)}:{String(s % 60).padStart(2, '0')}</>
+}
 
 const toBase64 = (blob) =>
   new Promise((resolve, reject) => {
@@ -71,19 +86,24 @@ const useLiveTrip = () => {
   return code
 }
 
-const TripRecorder = () => {
+const TripRecorder = ({ children }) => {
   const code = useLiveTrip()
-  const [consent, setConsent] = useState(() => localStorage.getItem(CONSENT_KEY) === 'yes')
+  const { pathname } = useLocation()
+  const [wanted, setWanted] = useState(() => localStorage.getItem(REC_KEY))
   const [status, setStatus] = useState('idle')
   const [note, setNote] = useState('')
+  const [startedAt, setStartedAt] = useState(0)
+  const active = Boolean(code) && wanted === code
 
   useEffect(() => {
-    if (!code || !consent) return undefined
+    if (!active) return undefined
     let cancelled = false
     let stream = null
     let recorder = null
 
     const start = async () => {
+      setStatus('starting')
+      setNote('')
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true })
         if (cancelled) {
@@ -109,10 +129,14 @@ const TripRecorder = () => {
           }, setNote)
         }
         recorder.start(PART_MS)
+        setStartedAt(Date.now())
         setStatus('recording')
       } catch (e) {
         console.error('Recording error:', e)
+        if (cancelled) return
+        localStorage.removeItem(REC_KEY)
         setStatus('blocked')
+        setWanted(null)
       }
     }
 
@@ -121,36 +145,43 @@ const TripRecorder = () => {
       cancelled = true
       if (recorder && recorder.state !== 'inactive') recorder.stop() // sends the last part
       if (stream) stream.getTracks().forEach((t) => t.stop())
-      setStatus('idle')
+      setStatus((s) => (s === 'blocked' ? s : 'idle'))
     }
-  }, [code, consent])
+  }, [code, active])
 
-  if (!code) return null
-
-  const allow = () => {
-    localStorage.setItem(CONSENT_KEY, 'yes')
-    setConsent(true)
+  const startRecording = () => {
+    if (!code) return
+    localStorage.setItem(REC_KEY, code)
+    setStatus('starting')
+    setWanted(code)
   }
 
+  const stopRecording = () => {
+    localStorage.removeItem(REC_KEY)
+    setWanted(null)
+  }
+
+  const recording = status === 'recording'
+
   return (
-    <div
-      role="status"
-      style={{
-        position: 'fixed', top: 12, left: '50%', transform: 'translateX(-50%)',
-        zIndex: 9999, background: '#000', color: '#fff', padding: '10px 16px',
-        borderRadius: 8, fontSize: 14, width: 'max-content', maxWidth: '90vw',
-      }}
-    >
-      {!consent && (
-        <>
-          Record trip audio for safety? Tell everyone in the vehicle.{' '}
-          <button onClick={allow} style={{ marginLeft: 8 }}>Allow recording</button>
-        </>
+    <RecorderContext.Provider value={{ code, status, note, startedAt, startRecording, stopRecording }}>
+      {children}
+      {code && pathname !== '/go/trip/live' && (
+        <button
+          type="button"
+          className="vr-rec-float"
+          onClick={recording ? stopRecording : startRecording}
+          disabled={status === 'starting'}
+          title="Tell everyone in the vehicle before recording"
+        >
+          {recording ? (
+            <>
+              <i className="vr-dot" /> Recording <RecordingTime since={startedAt} /> · Stop
+            </>
+          ) : status === 'blocked' ? 'Microphone blocked. Tap to retry' : 'Record trip audio'}
+        </button>
       )}
-      {consent && status === 'recording' && '🔴 Recording trip audio. Keep this screen open.'}
-      {consent && status === 'blocked' && 'Recording is off. Allow microphone access and reload.'}
-      {consent && status === 'idle' && 'Starting recording…'}
-    </div>
+    </RecorderContext.Provider>
   )
 }
 

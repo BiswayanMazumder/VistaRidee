@@ -15,8 +15,7 @@ import UserActivity from './BookingPage/UserActivity';
 
 function App() {
   return (
-    <>
-      <TripRecorder />
+    <TripRecorder>
       <Routes>
         <Route path="/" element={<PreLoginLandingPage_Festive />} />
         <Route path="auth/signup" element={<SignupUser />} />
@@ -28,7 +27,7 @@ function App() {
         <Route path="/go/trip/complete" element={<TripCompletePage />} />
         <Route path="/go/activity" element={<UserActivity />} />
       </Routes>
-    </>
+    </TripRecorder>
   );
 }
 
