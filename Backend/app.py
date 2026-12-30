@@ -8990,7 +8990,192 @@ def live_socket(ws):
     except Exception:
         log.exception("live: socket error")
 
+HISTORY_WHEN = "COALESCE(t.completed_at, t.cancelled_at, t.requested_at)"
+HISTORY_PER_PAGE = 20
+HISTORY_TOPICS = {
+    "lost_item": "I lost an item",
+    "safety": "Report a safety concern",
+    "billing": "Fare or billing issue",
+    "support": "Contact customer support",
+}
 
+
+def history_route(origin, destination):
+    key = os.getenv("GOOGLE_MAPS_API")
+    if key:
+        try:
+            res = requests.post(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                headers={"X-Goog-Api-Key": key, "X-Goog-FieldMask": "routes.polyline"},
+                json={
+                    "origin": {"location": {"latLng": {"latitude": origin[0], "longitude": origin[1]}}},
+                    "destination": {"location": {"latLng": {"latitude": destination[0], "longitude": destination[1]}}},
+                    "travelMode": "DRIVE",
+                    "polylineEncoding": "GEO_JSON_LINESTRING",
+                },
+                timeout=TIMEOUT,
+            )
+            res.raise_for_status()
+            line = res.json()["routes"][0]["polyline"]["geoJsonLinestring"]["coordinates"]
+            return [[lat, lng] for lng, lat in line]
+        except Exception:
+            log.exception("history: route lookup failed")
+    return [list(origin), list(destination)]
+
+
+def history_trip(cur, uid, trip_code):
+    cur.execute(
+        f"""
+        SELECT t.trip_code, t.status, {HISTORY_WHEN}, t.started_at, t.completed_at,
+               t.pickup_address, t.pickup_lat, t.pickup_lng, t.drop_address, t.drop_lat, t.drop_lng,
+               t.distance_km, t.duration_min, t.rider_total, t.base_fare, t.distance_time_fare,
+               t.surge_amount, t.service_fee, t.waiting_fee, t.tip, t.cancellation_fee,
+               t.payment_method, rt.name,
+               COALESCE(NULLIF(p.full_name, ''), u.username), p.avatar_url,
+               v.make_model, v.license_plate, s.rating,
+               (SELECT COUNT(*) FROM trips x WHERE x.driver_id = t.driver_id AND x.status = 'completed')
+        FROM trips t
+        LEFT JOIN ride_types rt ON rt.slug = t.ride_type
+        LEFT JOIN app_users u ON u.id = t.driver_id
+        LEFT JOIN driver_profile p ON p.user_id = t.driver_id
+        LEFT JOIN driver_vehicles v ON v.id = t.vehicle_id
+        LEFT JOIN driver_stats s ON s.driver_id = t.driver_id
+        WHERE t.rider_id = %s AND t.trip_code = %s AND t.status IN ('completed', 'cancelled')
+        """,
+        (uid, trip_code),
+    )
+    r = cur.fetchone()
+    if not r:
+        return None
+    done = r[1] == "completed"
+    total = money(r[13]) if done else money(r[20])
+    parts = [
+        ("Base fare", money(r[14])),
+        ("Distance and time", money(r[15])),
+        ("Surge", money(r[16])),
+        ("Booking fee", money(r[17])),
+        ("Waiting charge", money(r[18])),
+    ]
+    if done:
+        rows = [{"label": k, "amount": v} for k, v in parts if v]
+        rest = round(total - sum(v for _, v in parts), 2)
+        if rest > 0:
+            rows.append({"label": "Taxes, tolls and fees", "amount": rest})
+    else:
+        rows = [{"label": "Cancellation fee", "amount": total}]
+    tip = money(r[19])
+    if tip:
+        rows.append({"label": "Tip", "amount": tip})
+    minutes = (r[4] - r[3]).total_seconds() / 60 if r[3] and r[4] else float(r[12] or 0)
+    return {
+        "code": r[0], "status": r[1], "at": r[2].isoformat(),
+        "started_at": r[3].isoformat() if r[3] else None,
+        "completed_at": r[4].isoformat() if r[4] else None,
+        "pickup": {"address": r[5], "lat": r[6], "lng": r[7]},
+        "drop": {"address": r[8], "lat": r[9], "lng": r[10]},
+        "distance_km": money(r[11]), "duration_min": round(minutes),
+        "total": round(total + tip, 2), "breakdown": rows,
+        "payment_method": r[21], "ride_name": r[22] or "Ride",
+        "driver": {
+            "name": r[23], "avatar_url": r[24] or "", "vehicle": r[25] or "", "plate": r[26] or "",
+            "rating": float(r[27]) if r[27] is not None else None, "trips": int(r[28]),
+        } if r[23] else None,
+    }
+
+
+@app.get("/api/rides/history")
+@rider_db
+def rider_history(conn, uid):
+    kind = request.args.get("type", "all")
+    status = request.args.get("status", "completed")
+    days = request.args.get("days", 30, type=int)
+    page = max(1, request.args.get("page", 1, type=int))
+    q = (request.args.get("q") or "").strip()[:60]
+    where = "WHERE t.rider_id = %s AND t.status = ANY(%s)"
+    args = [uid, [status] if status in ("completed", "cancelled") else ["completed", "cancelled"]]
+    if days > 0:
+        where += f" AND {HISTORY_WHEN} >= NOW() - make_interval(days => %s)"
+        args.append(min(days, 3650))
+    if kind == "rides":
+        where += " AND NOT COALESCE(rt.is_parcel, FALSE)"
+    elif kind == "parcel":
+        where += " AND rt.is_parcel"
+    elif kind == "rentals":
+        where += " AND FALSE"
+    if q:
+        where += (
+            " AND (t.pickup_address ILIKE %s OR t.drop_address ILIKE %s OR t.trip_code ILIKE %s"
+            f" OR to_char({HISTORY_WHEN} AT TIME ZONE 'Asia/Kolkata', 'Dy, Mon DD YYYY') ILIKE %s)"
+        )
+        args += [f"%{q}%"] * 4
+    base = "FROM trips t LEFT JOIN ride_types rt ON rt.slug = t.ride_type"
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT COUNT(*) {base} {where}", args)
+        total = cur.fetchone()[0]
+        cur.execute(
+            f"SELECT t.trip_code {base} {where} ORDER BY {HISTORY_WHEN} DESC LIMIT %s OFFSET %s",
+            args + [HISTORY_PER_PAGE, (page - 1) * HISTORY_PER_PAGE],
+        )
+        items = [history_trip(cur, uid, row[0]) for row in cur.fetchall()]
+    return no_store({"ok": True, "items": items, "total": total, "has_more": page * HISTORY_PER_PAGE < total})
+
+
+@app.get("/api/rides/history/<trip_code>/route")
+@rider_db
+def rider_history_route(conn, uid, trip_code):
+    with conn.cursor() as cur:
+        trip = history_trip(cur, uid, trip_code)
+    if not trip:
+        return error("Trip not found.", 404)
+    a, b = trip["pickup"], trip["drop"]
+    return jsonify({"ok": True, "points": history_route((a["lat"], a["lng"]), (b["lat"], b["lng"]))})
+
+
+@app.get("/api/rides/history/<trip_code>/receipt")
+@rider_db
+def rider_history_receipt(conn, uid, trip_code):
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table
+
+    with conn.cursor() as cur:
+        t = history_trip(cur, uid, trip_code)
+    if not t:
+        return error("Trip not found.", 404)
+    styles = getSampleStyleSheet()
+    buf = BytesIO()
+    rows = [[x["label"], _rupees(x["amount"], "Rs. ")] for x in t["breakdown"]]
+    rows.append(["Total", _rupees(t["total"], "Rs. ")])
+    SimpleDocTemplate(buf).build([
+        Paragraph("Vistaride receipt", styles["Title"]),
+        Paragraph(f"Trip {escape(t['code'])}, {_ist_text(datetime.fromisoformat(t['at']))}", styles["Normal"]),
+        Paragraph(f"From: {escape(t['pickup']['address'])}", styles["Normal"]),
+        Paragraph(f"To: {escape(t['drop']['address'])}", styles["Normal"]),
+        Spacer(1, 16),
+        Table(rows, colWidths=[300, 150]),
+    ])
+    return no_store({"ok": True, "filename": f"Vistaride-{t['code']}.pdf",
+                     "pdf": base64.b64encode(buf.getvalue()).decode()})
+
+
+@app.post("/api/rides/history/<trip_code>/help")
+@rider_db
+def rider_history_help(conn, uid, trip_code):
+    data = body_dict()
+    subject = HISTORY_TOPICS.get(str(data.get("topic") or ""))
+    message = str(data.get("message") or "").strip()[:1000]
+    if not subject or len(message) < 5:
+        return error("Describe the problem in at least 5 characters.")
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO support_tickets (user_id, trip_id, subject, message) "
+            "SELECT %s, id, %s, %s FROM trips WHERE trip_code = %s AND rider_id = %s RETURNING id",
+            (uid, subject, message, trip_code, uid),
+        )
+        row = cur.fetchone()
+    if not row:
+        return error("Trip not found.", 404)
+    conn.commit()
+    return jsonify({"ok": True, "ticket_id": row[0]})
 init_db()
 
 if __name__ == "__main__":

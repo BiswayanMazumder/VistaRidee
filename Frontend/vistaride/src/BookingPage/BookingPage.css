@@ -27,7 +27,9 @@
     letter-spacing: -1px;
     color: #000;
 }
-
+.vistalogo:hover{
+    cursor: pointer;
+}
 .vistanav {
     display: flex;
     flex-direction: row;

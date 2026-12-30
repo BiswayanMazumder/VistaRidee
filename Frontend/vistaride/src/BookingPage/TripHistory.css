@@ -1,0 +1,62 @@
+.th-detail{
+    font-family: "Figtree", "Helvetica Neue", Arial, sans-serif;
+}
+.th{color:#111;background:#fff;font-size:14px}
+.th *{box-sizing:border-box}
+.th h1,.th h2,.th h3,.th p{margin:0}
+.th button,.th input,.th select,.th textarea{font:inherit;color:inherit;background:#fff;border:1px solid #e2e2e2;border-radius:8px;padding:8px 12px}
+.th button{cursor:pointer}
+.th :focus-visible{outline:2px solid #111;outline-offset:2px}
+.th-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:16px 32px;border-bottom:1px solid #eee}
+.th-bar h1{font-size:18px;margin-right:auto}
+.th-bar h1 span{font-weight:400;color:#666}
+.th-bar input{width:min(294px,100%)}
+.th .th-chip{border-radius:999px}
+.th .th-chip.on{background:#000;color:#fff;border-color:#000}
+.th-body{display:grid;grid-template-columns:404px 1fr;height:calc(100vh - 130px)}
+.th aside{overflow-y:auto;padding:20px 28px 20px 32px;border-right:1px solid #eee}
+.th aside header{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+.th aside h2{font-size:16px}
+.th .th-card{display:flex;flex-direction:column;gap:4px;width:100%;text-align:left;margin-bottom:10px;padding:12px}
+.th .th-card.on{border:2px solid #111;padding:11px}
+.th-row{display:flex;justify-content:space-between;gap:8px}
+.th small,.th p,.th aside header span{color:#666;font-size:12px}
+.th small{display:block}
+.th-detail{overflow-y:auto;padding:22px 28px;min-width:0}
+.th-title{display:flex;justify-content:space-between;gap:16px;margin-bottom:16px}
+.th-total{text-align:right}
+.th-total strong{font-size:20px;margin-left:10px}
+.th-badge{background:#fdecec;color:#a32121;border-radius:999px;padding:3px 8px;font-size:11px}
+.th-badge.completed{background:#e6f6ea;color:#146c2e}
+.th-columns{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+.th-map{position:relative;isolation:isolate;margin-bottom:16px}
+.th-map-canvas{height:154px;border:1px solid #e2e2e2;border-radius:8px}
+.th-map-stats{position:absolute;z-index:500;top:10px;left:48px;background:#fff;padding:4px 10px;border-radius:6px;font-size:11px}
+.th .th-pin,.th-pin{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;color:#fff;font-size:11px;border:0;flex:none}
+.th-pin.a{background:#1f8a4c}
+.th-pin.b{background:#d23b3b}
+.th-stop{display:flex;gap:12px;margin-bottom:14px}
+.th-stop div{flex:1}
+.th-stop b{display:block}
+.th-driver{display:flex;gap:12px;align-items:center;border:1px solid #e2e2e2;border-radius:8px;padding:14px}
+.th-driver img,.th-avatar{width:42px;height:42px;border-radius:50%;object-fit:cover}
+.th-avatar{display:grid;place-items:center;background:#eee}
+.th-fare{background:#fafafa;border:1px solid #e2e2e2;border-radius:8px;padding:10px}
+.th-fare div{display:flex;justify-content:space-between;padding:2px 0}
+.th-fare .th-sum{border-top:1px solid #e2e2e2;margin-top:8px;padding-top:8px;font-weight:700}
+.th .th-fare button{width:100%;margin-top:8px;font-size:12px;font-weight:600}
+.th h3{font-size:13px;margin:14px 0 8px}
+.th-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.th .th-grid button{text-align:left;font-size:12px}
+.th .th-grid button[aria-pressed="true"]{border-color:#111}
+.th-help{display:grid;gap:8px;margin-top:8px}
+@media (max-width:1100px){.th-columns{grid-template-columns:1fr}}
+@media (max-width:760px){.th-body{display:block;height:auto}.th-bar,.th aside,.th-detail{padding-left:16px;padding-right:16px}.th aside{max-height:50vh}.th-title{flex-direction:column}.th-total{text-align:left}}
+.th .th-sk,.th-sk{display:block;border-radius:6px;background:linear-gradient(90deg,#eee 25%,#f7f7f7 50%,#eee 75%);background-size:200% 100%;animation:th-shimmer 1.3s linear infinite}
+.th .th-sk-count{width:64px;height:14px}
+.th-sk-card{height:96px;margin-bottom:10px}
+.th-sk-line{height:16px;margin-bottom:10px;width:60%}
+.th-sk-block{height:154px;margin-bottom:16px}
+.th-map-cover{position:absolute;inset:0;z-index:600;pointer-events:none}
+@keyframes th-shimmer{to{background-position:-200% 0}}
+@media (prefers-reduced-motion:reduce){.th .th-sk,.th-sk{animation:none}}

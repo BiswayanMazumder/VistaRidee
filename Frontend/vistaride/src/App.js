@@ -11,6 +11,7 @@ import EarningAndStatement from './Driver_Page/ApprovedDriverPage/EarningAndStat
 import TripsandActivity from './Driver_Page/ApprovedDriverPage/TripsandActivity';
 import TripRecorder from './reusable_Components/TripRecorder';
 import PreLoginLandingPage_Festive from './LandingPage_PreLogin/PreLoginLandingPage_Festive';
+import UserActivity from './BookingPage/UserActivity';
 
 function App() {
   return (
@@ -25,6 +26,7 @@ function App() {
         <Route path="/go/trip/live" element={<TripLivePage />} />
         <Route path="/driver/trips" element={<TripsandActivity />} />
         <Route path="/go/trip/complete" element={<TripCompletePage />} />
+        <Route path="/go/activity" element={<UserActivity />} />
       </Routes>
     </>
   );

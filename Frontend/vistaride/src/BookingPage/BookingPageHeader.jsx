@@ -58,7 +58,9 @@ const BookingPageHeader = () => {
   return (
     <div className="BookingPageHeaderdesign">
       <div className="vistalogoandbtns">
-        <span className="vistalogo">Vistaride</span>
+        <span className="vistalogo" onClick={()=>{
+          navigate('/go/home')
+        }}>Vistaride</span>
         <nav className="vistanav">
           <button
             type="button"
@@ -87,7 +89,9 @@ const BookingPageHeader = () => {
         </nav>
       </div>
 
-      <div className="vistaheaderright" ref={menuRef}>
+      <div className="vistaheaderright" ref={menuRef} onClick={()=>{
+        navigate('/go/activity')
+      }}>
         <button type="button" className="vistaactivitybtn">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <rect x="5" y="3" width="14" height="18" rx="2" />
