@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react'
 import BookingPageHeader from './BookingPageHeader'
 import { PageSkeleton } from './Skeletons'
+import HelpCenter from './HelpCenter'
 
 const TripHistory = lazy(() => import('./TripHistory'))
 
@@ -125,6 +126,7 @@ const UserActivity = () => {
       <Suspense fallback={<PageSkeleton />}>
         <TripHistory onSelect={triggerSnowBurst} />
       </Suspense>
+      <HelpCenter />
     </div>
   )
 }

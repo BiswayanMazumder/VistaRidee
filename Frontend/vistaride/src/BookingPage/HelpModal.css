@@ -1,0 +1,37 @@
+dialog.hm { width: min(460px, calc(100vw - 24px)); height: min(620px, 90dvh); padding: 0; border: 0; border-radius: 20px; overflow: hidden; background: #fff; color: #000; box-shadow: 0 30px 80px rgba(0,0,0,.35); }
+dialog.hm[open] { display: flex; flex-direction: column; }
+dialog.hm::backdrop { background: rgba(0,0,0,.55); backdrop-filter: blur(3px); }
+dialog.hm * { box-sizing: border-box; }
+dialog.hm button, dialog.hm textarea { font: inherit; }
+dialog.hm button { cursor: pointer; }
+dialog.hm button:disabled { opacity: .4; cursor: default; }
+
+dialog.hm header { display: flex; align-items: center; gap: 12px; padding: 18px 20px; background: #000; color: #fff; }
+dialog.hm header div { flex: 1; }
+dialog.hm h3 { margin: 0; font-size: 19px; }
+dialog.hm header small { color: #bbb; }
+dialog.hm .hm-icon { width: 34px; height: 34px; border: 0; border-radius: 50%; background: #2a2a2a; color: #fff; }
+
+dialog.hm .hm-body { flex: 1; overflow-y: auto; padding: 12px 20px; }
+dialog.hm .hm-row { display: flex; justify-content: space-between; width: 100%; padding: 17px 4px; border: 0; border-bottom: 1px solid #eee; background: none; color: #000; font-weight: 600; text-align: left; }
+dialog.hm .hm-row:hover { background: #f6f6f6; }
+
+dialog.hm .hm-chat { display: flex; flex-direction: column; gap: 10px; background: #f6f6f6; }
+dialog.hm .hm-chat p { max-width: 85%; margin: 0; padding: 11px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+dialog.hm p.model { align-self: flex-start; background: #fff; border-radius: 4px 18px 18px 18px; }
+dialog.hm p.user { align-self: flex-end; background: #000; color: #fff; border-radius: 18px 4px 18px 18px; }
+dialog.hm p.hm-error { align-self: stretch; max-width: 100%; background: #fdecea; color: #b3160d; border-radius: 10px; }
+
+dialog.hm footer { padding: 14px 16px; border-top: 1px solid #eee; }
+dialog.hm textarea { width: 100%; resize: none; padding: 12px 14px; border: 2px solid transparent; border-radius: 14px; background: #f1f1f1; }
+dialog.hm textarea:focus { outline: 0; border-color: #000; background: #fff; }
+dialog.hm footer div { display: flex; gap: 10px; margin-top: 10px; }
+dialog.hm footer div button { flex: 1; }
+dialog.hm .hm-primary, dialog.hm .hm-secondary { padding: 12px 20px; border: 0; border-radius: 12px; font-weight: 700; }
+dialog.hm .hm-primary { background: #000; color: #fff; }
+dialog.hm .hm-secondary { background: #eee; color: #000; }
+dialog.hm footer small { display: block; margin-top: 8px; color: #6b6b6b; }
+
+dialog.hm .hm-done { margin: auto; padding: 24px; text-align: center; }
+dialog.hm .hm-done span { display: inline-grid; place-items: center; width: 64px; height: 64px; border-radius: 50%; background: #06803c; color: #fff; font-size: 30px; }
+dialog.hm .hm-done strong { display: block; margin-bottom: 12px; font-size: 26px; letter-spacing: 2px; }

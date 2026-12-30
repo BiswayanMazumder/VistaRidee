@@ -517,7 +517,7 @@ def hash_otp(identifier, code):
 
 def send_otp_email(to_email, code):
     api_key = os.getenv("RESEND_API_KEY")
-    sender = os.getenv("RESEND_FROM") or "Vistaride <onboarding@resend.dev>"
+    sender = os.getenv("RESEND_FROM") or "Support <help@vantedgee.me>"
     if not api_key:
         raise ConfigError("RESEND_API_KEY is not configured.")
     minutes = max(1, OTP_TTL_SECONDS // 60)
@@ -6858,7 +6858,7 @@ def send_payout_email(to_email, p):
     """Runs in a background thread. Never raises: a mail problem must not affect the payout."""
     try:
         api_key = os.getenv("RESEND_API_KEY")
-        sender = os.getenv("RESEND_FROM") or "Vistaride <onboarding@resend.dev>"
+        sender = os.getenv("RESEND_FROM") or "Vistaride Payouts<payouts@resend.dev>"
         if not api_key:
             log.warning("payout email: RESEND_API_KEY is not configured, skipping")
             return
@@ -9157,14 +9157,366 @@ def rider_history_receipt(conn, uid, trip_code):
                      "pdf": base64.b64encode(buf.getvalue()).decode()})
 
 
+HELP_OPTIONS = {
+    "lost_item": {
+        "phone": "Phone or electronics", "wallet": "Wallet, cards or cash", "bag": "Bag or luggage",
+        "keys": "Keys or documents", "other": "Something else",
+    },
+    "safety": {
+        "driving": "Unsafe or rash driving", "behaviour": "Driver behaviour or harassment",
+        "mismatch": "Different driver or vehicle", "accident": "Accident or injury", "other": "Something else",
+    },
+    "billing": {
+        "overcharged": "Charged more than expected", "double": "Charged twice", "cash": "Extra cash demanded",
+        "cancel_fee": "Cancellation fee", "waiting": "Waiting charge", "other": "Something else",
+    },
+    "support": {
+        "app": "App problem", "receipt": "Receipt or invoice", "account": "My account",
+        "feedback": "Feedback about the trip", "other": "Something else",
+    },
+}
+GEMINI_MODEL = os.getenv("GEMINI_MODEL") or "gemini-3.8-flash"
+
+
+def help_history(raw):
+    """Last 10 chat turns from the browser, cleaned. The first turn is always the user's."""
+    turns = []
+    for m in (raw if isinstance(raw, list) else [])[-10:]:
+        if not isinstance(m, dict) or m.get("role") not in ("user", "model"):
+            continue
+        text = str(m.get("text") or "").strip()[:1000]
+        if text:
+            turns.append({"role": m["role"], "text": text})
+    while turns and turns[0]["role"] != "user":
+        turns.pop(0)
+    return turns
+
+
+def ask_gemini(system, turns):
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise ConfigError("GEMINI_API_KEY is not configured.")
+    res = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": key},
+        json={
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": t["role"], "parts": [{"text": t["text"]}]} for t in turns],
+            "generationConfig": {"maxOutputTokens": 1024, "thinkingConfig": {"thinkingLevel": "low"}},
+        },
+        timeout=25,
+    )
+    res.raise_for_status()
+    parts = res.json()["candidates"][0]["content"]["parts"]
+    reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if not reply:
+        raise ValueError("empty Gemini reply")
+    return reply
+
+
+# Paste into app.py just above init_db(), after deleting the old send_ticket_email().
+_support_ready = False
+
+
+TICKET_EVENTS = {
+    "created": ("We’ve got your request", 1),
+    "message": ("Your message was added", 2),
+    "ai": ("You have a new reply", 2),
+    "agent": ("Support replied to you", 2),
+    "reopened": ("Your ticket was reopened", 2),
+    "resolved": ("Your ticket is resolved", 3),
+}
+
+
+def support_ai(subject, message, thread):
+    turns = [{"role": "user", "text": message[:1500]}]
+    turns += [{"role": "user" if m["role"] == "rider" else "model", "text": m["text"]} for m in thread[-9:]]
+    system = (
+        "You are Vistaride support, in an open ticket. Plain text, under 90 words, in the customer's "
+        "language. Acknowledge the problem, then ask for one missing detail or give one next step. "
+        "Never promise refunds or timelines or claim to have acted. A human agent can review this "
+        f"ticket. If anyone is in danger, say to call 112 first.\nTicket: {subject}"
+    )
+    try:
+        return ask_gemini(system, turns)
+    except Exception:
+        log.exception("support: AI reply failed")
+        return None
+
+
+def notify_ticket(tid, event, note=""):
+    conn = None
+    try:
+        api_key = os.getenv("RESEND_API_KEY")
+        if not api_key:
+            log.warning("ticket email: RESEND_API_KEY is not configured")
+            return
+        conn = db_connect()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT s.subject, u.email, u.id, t.trip_code FROM support_tickets s "
+                "JOIN app_users u ON u.id = s.user_id LEFT JOIN trips t ON t.id = s.trip_id "
+                "WHERE s.id = %s", (tid,))
+            row = cur.fetchone()
+            if not row:
+                return
+            subject, email, uid, code = row
+            trip = history_trip(cur, uid, code) if code else None
+        title, step = TICKET_EVENTS[event]
+        number = f"VRT{tid:06d}"
+        details = [("Concern", subject)]
+        if trip:
+            details += [
+                ("Trip", trip["code"]),
+                ("Date", _ist_text(datetime.fromisoformat(trip["at"]))),
+                ("Pickup", trip["pickup"]["address"]),
+                ("Dropoff", trip["drop"]["address"]),
+                ("Total", _rupees(trip["total"])),
+            ]
+        rows = "".join(
+            f'<p style="margin:0;padding:10px 0;border-bottom:1px solid #eee">'
+            f'<span style="color:#6b6b6b">{k}</span><br>{escape(str(v))}</p>' for k, v in details)
+        steps = "".join(
+            f'<td width="33%" style="border-top:4px solid {"#000" if i < step else "#e2e2e2"};'
+            f'padding-top:8px;font-size:12px">{name}</td>'
+            for i, name in enumerate(("Received", "In progress", "Resolved")))
+        body = (f'<p style="white-space:pre-wrap;background:#f6f6f6;padding:14px;border-radius:8px">'
+                f'{escape(note)}</p>') if note else ""
+        html = (
+            '<div style="font-family:Helvetica,Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#000">'
+            f'<b style="font-size:20px">Vistaride</b><h1 style="font-size:28px">{title}</h1>'
+            f'<p style="color:#6b6b6b">Ticket {number}</p>'
+            f'<table width="100%" cellspacing="4"><tr>{steps}</tr></table>{body}{rows}'
+            f'<p><a href="{FRONTEND_URL}/go/activity" style="display:block;background:#000;color:#fff;'
+            'text-align:center;padding:14px;border-radius:8px;text-decoration:none">View ticket</a></p>'
+            '<p style="font-size:12px;color:#6b6b6b">In an emergency call 112. We never ask for your OTP or password.</p></div>'
+        )
+        res = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"from": os.getenv("RESEND_FROM") or "Vistaride <onboarding@resend.dev>",
+                  "to": [email], "subject": f"[{number}] {title}", "html": html},
+            timeout=15,
+        )
+        res.raise_for_status()
+    except Exception:
+        log.exception("ticket email: failed to send")
+    finally:
+        if conn:
+            conn.close()
+
+
+def open_ticket(tid):
+    conn = None
+    reply = None
+    try:
+        conn = db_connect()
+        ensure_support_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT subject, message FROM support_tickets WHERE id = %s", (tid,))
+            subject, message = cur.fetchone()
+        conn.rollback()
+        reply = support_ai(subject, message, [])
+        if reply:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO support_messages (ticket_id, role, body) VALUES (%s, 'ai', %s)", (tid, reply))
+            conn.commit()
+    except Exception:
+        log.exception("support: could not open ticket")
+    finally:
+        if conn:
+            conn.close()
+    notify_ticket(tid, "created", reply or "")
+
+
+def ensure_support_schema(conn):
+    global _support_ready
+    if _support_ready:
+        return
+    with conn.cursor() as cur:
+        cur.execute("""CREATE TABLE IF NOT EXISTS support_messages (
+            id BIGSERIAL PRIMARY KEY,
+            ticket_id BIGINT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+            role TEXT NOT NULL CHECK (role IN ('rider','ai','agent')),
+            body TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+    conn.commit()
+    _support_ready = True
+
+
+def support_ticket(cur, tid, uid):
+    cur.execute(
+        "SELECT s.id, s.subject, s.message, s.status, s.created_at, t.trip_code "
+        "FROM support_tickets s LEFT JOIN trips t ON t.id = s.trip_id "
+        "WHERE s.id = %s AND s.user_id = %s", (tid, uid))
+    r = cur.fetchone()
+    if not r:
+        return None
+    return {"id": r[0], "number": f"VRT{r[0]:06d}", "subject": r[1], "message": r[2],
+            "status": r[3], "at": r[4].isoformat(), "trip_code": r[5]}
+
+
+def support_thread(cur, tid):
+    cur.execute("SELECT id, role, body, created_at FROM support_messages WHERE ticket_id = %s ORDER BY id", (tid,))
+    return [{"id": r[0], "role": r[1], "text": r[2], "at": r[3].isoformat()} for r in cur.fetchall()]
+
+
+@app.get("/api/support/tickets")
+@rider_db
+def support_list(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, subject, status, created_at FROM support_tickets "
+                    "WHERE user_id = %s ORDER BY id DESC LIMIT 50", (uid,))
+        items = [{"id": r[0], "number": f"VRT{r[0]:06d}", "subject": r[1], "status": r[2],
+                  "at": r[3].isoformat()} for r in cur.fetchall()]
+    return no_store({"ok": True, "tickets": items})
+
+
+@app.get("/api/support/tickets/<int:tid>")
+@rider_db
+def support_detail(conn, uid, tid):
+    ensure_support_schema(conn)
+    with conn.cursor() as cur:
+        ticket = support_ticket(cur, tid, uid)
+        if not ticket:
+            return error("Ticket not found.", 404)
+        return no_store({"ok": True, "ticket": ticket, "messages": support_thread(cur, tid)})
+
+
+@app.post("/api/support/tickets/<int:tid>/messages")
+@rider_db
+def support_send(conn, uid, tid):
+    text = str(body_dict().get("message") or "").strip()[:1000]
+    if not text:
+        return error("Type a message.")
+    if onboarding_rate_limited("supportmsg", uid, 10):
+        return error("Too many messages. Please wait a minute.", 429)
+    ensure_support_schema(conn)
+    add = "INSERT INTO support_messages (ticket_id, role, body) VALUES (%s, %s, %s)"
+    with conn.cursor() as cur:
+        ticket = support_ticket(cur, tid, uid)
+        if not ticket:
+            return error("Ticket not found.", 404)
+        cur.execute(add, (tid, "rider", text))
+        cur.execute("UPDATE support_tickets SET status = 'open' WHERE id = %s", (tid,))
+        thread = support_thread(cur, tid)
+    conn.commit()
+    reply = None
+    if not any(m["role"] == "agent" for m in thread):
+        reply = support_ai(ticket["subject"], ticket["message"], thread)
+        if reply:
+            with conn.cursor() as cur:
+                cur.execute(add, (tid, "ai", reply))
+            conn.commit()
+    note = f"You: {text}" + (f"\n\nAssistant: {reply}" if reply else "")
+    event = "reopened" if ticket["status"] == "resolved" else ("ai" if reply else "message")
+    _pool.submit(notify_ticket, tid, event, note)
+    with conn.cursor() as cur:
+        return no_store({"ok": True, "messages": support_thread(cur, tid)})
+
+
+@app.post("/api/support/tickets/<int:tid>/resolve")
+@rider_db
+def support_resolve(conn, uid, tid):
+    with conn.cursor() as cur:
+        cur.execute("UPDATE support_tickets SET status = 'resolved' WHERE id = %s AND user_id = %s", (tid, uid))
+        if not cur.rowcount:
+            return error("Ticket not found.", 404)
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/support/admin/tickets/<int:tid>/reply")
+def support_agent_reply(tid):
+    token = os.getenv("SUPPORT_ADMIN_TOKEN") or ""
+    if not token or not hmac.compare_digest(request.headers.get("X-Admin-Token", "").encode(), token.encode()):
+        return error("Not allowed.", 403)
+    text = str(body_dict().get("message") or "").strip()[:2000]
+    if not text:
+        return error("Type a message.")
+    conn = db_connect()
+    try:
+        ensure_support_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute("UPDATE support_tickets SET status = 'pending' WHERE id = %s "
+                        "RETURNING user_id, subject, trip_id", (tid,))
+            row = cur.fetchone()
+            if not row:
+                return error("Ticket not found.", 404)
+            cur.execute("INSERT INTO support_messages (ticket_id, role, body) VALUES (%s, 'agent', %s)", (tid, text))
+            cur.execute("SELECT u.email, t.trip_code FROM app_users u LEFT JOIN trips t ON t.id = %s "
+                        "WHERE u.id = %s", (row[2], row[0]))
+            email, code = cur.fetchone()
+        conn.commit()
+    finally:
+        conn.close()
+    _pool.submit(send_ticket_email, email, f"VRT{tid:06d}", row[1], code, text)
+    return jsonify({"ok": True})
+
+
+@app.get("/api/rides/help/options")
+@session_required
+def ride_help_options():
+    return jsonify({"ok": True, "options": {
+        topic: [{"id": k, "label": v} for k, v in items.items()]
+        for topic, items in HELP_OPTIONS.items()
+    }})
+
+
+@app.post("/api/rides/history/<trip_code>/help/assist")
+@rider_db
+def rider_history_assist(conn, uid, trip_code):
+    data = body_dict()
+    topic = str(data.get("topic") or "")
+    issue = HELP_OPTIONS.get(topic, {}).get(str(data.get("issue") or ""))
+    turns = help_history(data.get("messages"))
+    if not issue or not turns or turns[-1]["role"] != "user":
+        return error("Choose a concern and type your question.")
+    if onboarding_rate_limited("helpai", uid, 10):
+        return error("Too many messages. Please wait a minute.", 429)
+    with conn.cursor() as cur:
+        t = history_trip(cur, uid, trip_code)
+    conn.rollback()
+    if not t:
+        return error("Trip not found.", 404)
+
+    facts = {k: t[k] for k in ("code", "status", "at", "ride_name", "total", "breakdown",
+                               "payment_method", "distance_km", "duration_min")}
+    system = (
+        "You are Vistaride's support assistant. Reply in the customer's language, in plain text, "
+        "under 90 words. Help only with this trip and concern. Never promise a refund, compensation "
+        "or a timeline, and never claim you took an action. You cannot create tickets: tell the "
+        "customer to press 'Raise ticket' if they need a person. If anyone is in danger or hurt, "
+        "first tell them to call 112.\n"
+        f"Concern: {HISTORY_TOPICS[topic]} - {issue}\nTrip data: {json.dumps(facts)}"
+    )
+    try:
+        reply = ask_gemini(system, turns)
+    except (requests.RequestException, ValueError, KeyError, IndexError):
+        log.exception("help assist: Gemini failed")
+        return error("The assistant is unavailable. You can still raise a ticket.", 502)
+    return jsonify({"ok": True, "reply": reply})
+
+
 @app.post("/api/rides/history/<trip_code>/help")
 @rider_db
 def rider_history_help(conn, uid, trip_code):
     data = body_dict()
-    subject = HISTORY_TOPICS.get(str(data.get("topic") or ""))
+    topic = str(data.get("topic") or "")
+    issue = HELP_OPTIONS.get(topic, {}).get(str(data.get("issue") or ""))
     message = str(data.get("message") or "").strip()[:1000]
-    if not subject or len(message) < 5:
-        return error("Describe the problem in at least 5 characters.")
+    if not issue or len(message) < 5:
+        return error("Choose a concern and describe it in at least 5 characters.")
+    if onboarding_rate_limited("helpticket", uid, 3):
+        return error("Too many tickets. Please wait a minute.", 429)
+
+    subject = f"{HISTORY_TOPICS[topic]}: {issue}"
+    chat = "\n".join(
+        f"{'Customer' if m['role'] == 'user' else 'Assistant'}: {m['text']}"
+        for m in help_history(data.get("messages"))
+    )
+    if chat:
+        message += f"\n\n--- Chat (as sent by the app) ---\n{chat}"
     with conn.cursor() as cur:
         cur.execute(
             "INSERT INTO support_tickets (user_id, trip_id, subject, message) "
@@ -9175,7 +9527,8 @@ def rider_history_help(conn, uid, trip_code):
     if not row:
         return error("Trip not found.", 404)
     conn.commit()
-    return jsonify({"ok": True, "ticket_id": row[0]})
+    _pool.submit(open_ticket, row[0])
+    return jsonify({"ok": True, "ticket_id": f"VRT{row[0]:06d}", "email": g.session_user.get("email")})
 init_db()
 
 if __name__ == "__main__":

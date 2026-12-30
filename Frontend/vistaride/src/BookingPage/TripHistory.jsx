@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import './TripHistory.css'
 import { CardSkeletons, DetailSkeleton, MapSkeleton } from './Skeletons'
 import { apiGet, apiPost } from '../Components/StateTransfer'
+import HelpModal from './HelpModal'
 
 const RouteMap = lazy(() => import('./RouteMap'))
 const BOOKING_PATH = '/go/ride'
@@ -18,7 +19,6 @@ const cap = (s) => s[0].toUpperCase() + s.slice(1)
 const Detail = ({ trip }) => {
   const navigate = useNavigate()
   const [topic, setTopic] = useState(null)
-  const [message, setMessage] = useState('')
   const [note, setNote] = useState('')
   const d = trip.driver
 
@@ -34,16 +34,7 @@ const Detail = ({ trip }) => {
     }
   }
 
-  const send = async () => {
-    try {
-      const r = await apiPost(`/api/rides/history/${trip.code}/help`, { topic, message })
-      setNote(`Sent. Your ticket number is ${r.ticket_id}.`)
-      setTopic(null)
-      setMessage('')
-    } catch (e) {
-      setNote(e.message)
-    }
-  }
+
 
   const share = async () => {
     const text = `Vistaride trip ${trip.code}: ${trip.pickup.address} to ${trip.drop.address}, ${rupees(trip.total)}`
@@ -117,10 +108,14 @@ const Detail = ({ trip }) => {
             {TOPICS.map(([id, label]) => <button key={id} aria-pressed={topic === id} onClick={() => { setTopic(id); setNote('') }}>{label}</button>)}
           </div>
           {topic && (
-            <div className="th-help">
-              <textarea rows="3" value={message} onChange={(e) => setMessage(e.target.value)} placeholder="Tell us what happened" />
-              <button onClick={send}>Send message</button>
-            </div>
+            <HelpModal
+              key={topic}
+              tripCode={trip.code}
+              topic={topic}
+              title={TOPICS.find(([id]) => id === topic)[1]}
+              onClose={() => setTopic(null)}
+              onRaised={setNote}
+            />
           )}
           <p role="status">{note}</p>
           <h3>Other Options</h3>
