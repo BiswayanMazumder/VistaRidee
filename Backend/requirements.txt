@@ -12,3 +12,4 @@ stripe
 flask-sock>=1.0.1
 simple-websocket>=1.3.1
 pywebpush
+google-genai

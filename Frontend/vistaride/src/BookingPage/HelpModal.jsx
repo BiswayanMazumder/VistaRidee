@@ -2,14 +2,39 @@ import React, { useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../Components/StateTransfer'
 import './HelpModal.css'
 
-const HelpModal = ({ tripCode, topic, title, onClose, onRaised }) => {
+const REASONS = [
+  'The driver took a longer or inefficient route',
+  'Incorrect toll or surcharge was applied',
+  'The driver didn’t end the trip when I got out',
+  'Added stops or detour not in the app',
+  'Other fare issue',
+]
+
+const ICONS = [
+  [/more than|higher/i, 'M4 18l6-6 4 4 6-8M15 8h5v5'],
+  [/twice|double/i, 'M9 9h11v11H9zM5 15H4V4h11v1'],
+  [/cash/i, 'M3 6h18v12H3zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z'],
+  [/cancel/i, 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM6 6l12 12'],
+  [/wait/i, 'M6 3h12M6 21h12M8 3c0 5 8 7 8 9s-8 4-8 9M16 3c0 5-8 7-8 9s8 4 8 9'],
+]
+const OTHER_ICON = 'M4 4h16v13H9l-5 4zM10 9a2 2 0 1 1 2 2v1M12 14.5v.1'
+
+const RowIcon = ({ label }) => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={ICONS.find(([re]) => re.test(label))?.[1] || OTHER_ICON} />
+  </svg>
+)
+
+const day = (v) => new Date(v).toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+
+const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
   const ref = useRef(null)
   const endRef = useRef(null)
   const [options, setOptions] = useState([])
   const [issue, setIssue] = useState(null)
   const [text, setText] = useState('')
   const [chat, setChat] = useState([])
-  const [busy, setBusy] = useState('')
+  const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [ticket, setTicket] = useState(null)
 
@@ -20,40 +45,38 @@ const HelpModal = ({ tripCode, topic, title, onClose, onRaised }) => {
       .catch((e) => setErr(e.message))
   }, [topic])
 
-  useEffect(() => { endRef.current?.scrollIntoView({ block: 'nearest' }) }, [chat, busy, err])
+  useEffect(() => { endRef.current?.scrollIntoView({ block: 'nearest' }) }, [chat, busy, err, ticket])
 
-  const typed = text.trim()
-  const said = [...chat.filter((m) => m.role === 'user').map((m) => m.text), typed].filter(Boolean).join('\n')
+  const reasons = topic === 'billing' && issue && /more than|higher/i.test(issue.label) ? REASONS : []
 
-  const ask = async () => {
-    if (busy) return
-    const messages = [...chat, { role: 'user', text: typed || `I need help with: ${issue.label}` }]
+  const send = async (value = text) => {
+    const msg = value.trim()
+    if (!msg || busy) return
+    const messages = [...chat, { role: 'user', text: msg }]
     setChat(messages)
     setText('')
-    setBusy('ask')
+    setBusy(true)
     setErr('')
     try {
       const r = await apiPost(`/api/rides/history/${tripCode}/help/assist`, { topic, issue: issue.id, messages })
       setChat([...messages, { role: 'model', text: r.reply }])
+      if (r.ticket_id) {
+        setTicket(r)
+        onRaised?.(`Ticket ${r.ticket_id} raised.`)
+      }
     } catch (e) {
       setChat(chat)
-      setText(typed)
+      setText(msg)
       setErr(e.message)
     }
-    setBusy('')
+    setBusy(false)
   }
 
-  const raise = async () => {
-    setBusy('raise')
-    setErr('')
-    try {
-      const r = await apiPost(`/api/rides/history/${tripCode}/help`, { topic, issue: issue.id, message: said, messages: chat })
-      setTicket(r)
-      onRaised?.(`Ticket ${r.ticket_id} raised.`)
-    } catch (e) {
-      setErr(e.message)
+  const onKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault()
+      send()
     }
-    setBusy('')
   }
 
   const back = () => { setIssue(null); setChat([]); setText(''); setErr('') }
@@ -61,46 +84,57 @@ const HelpModal = ({ tripCode, topic, title, onClose, onRaised }) => {
   return (
     <dialog ref={ref} className="hm" onClose={onClose} aria-labelledby="hm-title">
       <header>
-        {issue && !ticket && <button className="hm-icon" onClick={back} disabled={!!busy} aria-label="Back">←</button>}
+        {issue && !ticket && <button className="hm-icon" onClick={back} disabled={busy} aria-label="Back">←</button>}
         <div>
           <h3 id="hm-title">{issue ? issue.label : title}</h3>
-          <small>Trip #{tripCode}</small>
+          <small>Trip #{tripCode}{trip && ` · ${day(trip.at)}`}</small>
         </div>
         <button className="hm-icon" onClick={() => ref.current.close()} aria-label="Close">✕</button>
       </header>
 
-      {ticket ? (
-        <div className="hm-done" role="status">
-          <span>✓</span>
-          <h4>Ticket raised</h4>
-          <strong>{ticket.ticket_id}</strong>
-          {ticket.email && <p>We’re emailing the details to {ticket.email}.</p>}
-          <button className="hm-primary" onClick={() => ref.current.close()}>Done</button>
-        </div>
-      ) : !issue ? (
+      {!issue ? (
         <div className="hm-body">
           <p>What happened?</p>
           {options.map((o) => (
-            <button key={o.id} className="hm-row" onClick={() => setIssue(o)}>{o.label}<span>›</span></button>
+            <button key={o.id} className="hm-row" onClick={() => setIssue(o)}><RowIcon label={o.label} /><b>{o.label}</b><span>›</span></button>
           ))}
           {err && <p className="hm-error" role="alert">{err}</p>}
         </div>
       ) : (
         <>
           <div className="hm-body hm-chat" aria-live="polite">
-            <p className="model">Tell me what happened, or press “Ask assistant” to get started.</p>
+            <p className="model">Tell me what happened and I’ll help.</p>
+            {!chat.length && reasons.map((r) => (
+              <button key={r} className="hm-secondary" onClick={() => send(r)}>{r}</button>
+            ))}
             {chat.map((m, i) => <p key={i} className={m.role}>{m.text}</p>)}
-            {busy === 'ask' && <p className="model">Typing…</p>}
+            {busy && (
+              <p className="model hm-typing" role="status" aria-label="Assistant is typing">
+                <i /><i /><i />
+              </p>
+            )}
+            {ticket && (
+              <p className="model" role="status">
+                <b>{ticket.action === 'agent' ? 'Sent to a support agent' : 'Ticket raised'}: {ticket.ticket_id}</b>
+                {ticket.email && ` Updates go to ${ticket.email}.`}
+              </p>
+            )}
             {err && <p className="hm-error" role="alert">{err}</p>}
             <span ref={endRef} />
           </div>
           <footer>
-            <textarea rows="2" maxLength="1000" value={text} onChange={(e) => setText(e.target.value)} placeholder="Describe the problem" aria-label="Your message" />
-            <div>
-              <button className="hm-secondary" onClick={ask} disabled={!!busy}>{chat.length ? 'Send' : 'Ask assistant'}</button>
-              <button className="hm-primary" onClick={raise} disabled={!!busy || said.length < 5}>{busy === 'raise' ? 'Raising…' : 'Raise ticket'}</button>
-            </div>
-            {said.length < 5 && <small>Type at least 5 characters to raise a ticket.</small>}
+            {ticket ? (
+              <div>
+                <button className="hm-primary" onClick={() => ref.current.close()}>Done</button>
+              </div>
+            ) : (
+              <>
+                <textarea rows="2" maxLength="1000" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={onKeyDown} placeholder="Describe the problem" aria-label="Your message" />
+                <div>
+                  <button className="hm-primary" onClick={() => send()} disabled={busy || !text.trim()}>Send</button>
+                </div>
+              </>
+            )}
           </footer>
         </>
       )}
