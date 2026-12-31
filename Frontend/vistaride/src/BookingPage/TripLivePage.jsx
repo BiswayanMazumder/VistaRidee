@@ -43,6 +43,7 @@ const TripLivePage = () => {
   const dropMarkerRef = useRef(null)
   const prevDropMarkerRef = useRef(null)
   const prevDropLineRef = useRef(null)
+  const arrivedMarkerRef = useRef(null)
   const liveLineRef = useRef(null)
   const tripLineRef = useRef(null)
   const lastRouteRef = useRef({ key: '', at: 0 })
@@ -215,6 +216,30 @@ const TripLivePage = () => {
     : 0
   const billedWait = status === 'in_progress' && waiting ? waiting.fee : 0
   const cashExtra = (trip && trip.cash_extra) || 0
+  const arrivedPoint = trip && trip.arrived_point
+  const aLat = arrivedPoint ? arrivedPoint.lat : null
+  const aLng = arrivedPoint ? arrivedPoint.lng : null
+
+  useEffect(() => {
+    if (!mapReady) return
+    if (aLat == null) {
+      arrivedMarkerRef.current?.setMap(null)
+      arrivedMarkerRef.current = null
+      return
+    }
+    const position = { lat: aLat, lng: aLng }
+    if (arrivedMarkerRef.current) {
+      arrivedMarkerRef.current.setPosition(position)
+      return
+    }
+    const g = window.google.maps
+    arrivedMarkerRef.current = new g.Marker({
+      position,
+      map: mapRef.current,
+      title: 'Driver marked arrival here',
+      icon: { path: g.SymbolPath.CIRCLE, scale: 7, fillColor: '#f59e0b', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 },
+    })
+  }, [mapReady, aLat, aLng])
 
   useEffect(() => {
     if (!mapReady || !trip) return
@@ -369,7 +394,7 @@ const TripLivePage = () => {
   useEffect(() => {
     return () => {
       driverMoverRef.current?.stop()
-      ;[driverMarkerRef, pickupMarkerRef, dropMarkerRef, prevDropMarkerRef, prevDropLineRef, liveLineRef, tripLineRef].forEach((r) => {
+      ;[driverMarkerRef, pickupMarkerRef, dropMarkerRef, prevDropMarkerRef, prevDropLineRef, liveLineRef, tripLineRef, arrivedMarkerRef].forEach((r) => {
         if (r.current) r.current.setMap(null)
       })
     }
@@ -514,6 +539,10 @@ const TripLivePage = () => {
               )}
 
               {notice && <div className="vl-notice" role="status">{notice}</div>}
+
+              {status === 'arrived' && arrivedPoint && (
+                <p className="vl-sub">Driver marked arrival {arrivedPoint.gap_m} m from your pickup point (orange dot).</p>
+              )}
 
               {currentDrop && (
                 <div className="vl-queued-banner" role="status">

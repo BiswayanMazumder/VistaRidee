@@ -5852,7 +5852,8 @@ def requeue_trip(cur, trip, driver_id):
     cur.execute(
         """
         UPDATE trips SET status = 'requested', driver_id = NULL, vehicle_id = NULL,
-               accepted_at = NULL, arrived_at = NULL, requested_at = NOW()
+               accepted_at = NULL, arrived_at = NULL, arrived_lat = NULL, arrived_lng = NULL,
+               requested_at = NOW()
         WHERE id = %s
         """,
         (trip["id"],),
@@ -6036,6 +6037,8 @@ def trip_details(cur, trip):
     return {
         "waiting": waiting,
         **trip_edit_info(cur, trip),
+        **marked_points(cur, trip["trip_code"]),
+        **early_end_info(cur, trip["trip_code"]),
         "pickup": {"address": r[0], "lat": r[1], "lng": r[2]},
         "drop": {"address": r[3], "lat": r[4], "lng": r[5]},
         "distance_km": money(r[6]),
@@ -6442,6 +6445,114 @@ WAIT_FREE_MIN = int(os.getenv("WAIT_FREE_MIN") or "2")
 WAIT_RATE_PER_MIN = int(os.getenv("WAIT_RATE_PER_MIN") or "1")
 
 
+def driver_spot(cur, uid):
+    """Where the driver is right now: live Redis, then a recent DB position."""
+    live = live_get(uid)
+    if live:
+        return live["lat"], live["lng"]
+    cur.execute(
+        "SELECT lat, lng FROM driver_state WHERE driver_id = %s "
+        "AND last_seen > NOW() - make_interval(secs => %s)",
+        (uid, float(NEARBY_STALE_SECONDS)),
+    )
+    return cur.fetchone() or (None, None)
+
+
+def mark_spot(cur, uid):
+    """GPS sent with the Arrived/Complete tap, else the last known position."""
+    data = body_dict()
+    coords = valid_coords(data.get("lat"), data.get("lng")) if data.get("lat") is not None else None
+    return coords or driver_spot(cur, uid)
+
+
+def marked_points(cur, trip_code):
+    """Where the driver marked arrived/dropped, and how far that was from the booked point."""
+    cur.execute(
+        "SELECT arrived_lat, arrived_lng, pickup_lat, pickup_lng, "
+        "dropped_lat, dropped_lng, drop_lat, drop_lng FROM trips WHERE trip_code = %s",
+        (trip_code,),
+    )
+    r = cur.fetchone()
+
+    def point(lat, lng, booked_lat, booked_lng):
+        if lat is None or lng is None:
+            return None
+        return {"lat": lat, "lng": lng,
+                "gap_m": round(haversine_km(lat, lng, booked_lat, booked_lng) * 1000)}
+
+    return {"arrived_point": point(*r[0:4]), "dropped_point": point(*r[4:8])}
+
+
+EARLY_END_RADIUS_KM = float(os.getenv("EARLY_END_RADIUS_KM") or "0.3")
+
+
+def apply_early_end(cur, trip, point):
+    """Lowers the fare if the trip ended short of the drop. Call with the trip row locked."""
+    row = trip_edit_row(cur, trip["id"])
+    drop = (row["dlat"], row["dlng"])
+    if haversine_km(point[0], point[1], *drop) <= EARLY_END_RADIUS_KM:
+        return
+
+    cur.execute("SELECT waiting_fee FROM trips WHERE id = %s", (trip["id"],))
+    ride_fare = float(row["fare"] or 0) - float(cur.fetchone()[0])  # waiting is not recalculated
+
+    quote = price_trip_edit(trip, {**row, "fare": ride_fare}, "drop", point)
+    if quote is None:  # route service gave mixed results: charge in proportion to distance
+        pickup = (row["plat"], row["plng"])
+        ratio = min(1.0, haversine_km(*pickup, *point) / max(haversine_km(*pickup, *drop), 0.05))
+        products = get_pricing_products()
+        prod = next((x for x in products if x["id"] == trip["ride_type"]), products[0])
+        floor = (prod["min_fare"] * pricing_city(*pickup)[1] + prod["booking_fee"]) * (1 + PRICING_GST_RATE)
+        quote = {
+            "new_fare": round(max(min(ride_fare, floor), ride_fare * ratio), 2),
+            "distance_km": round(float(row["km"] or 0) * ratio, 2),
+            "duration_min": round(float(row["min"] or 0) * ratio, 1),
+        }
+
+    saved = round(ride_fare - quote["new_fare"], 2)
+    if saved <= 0:
+        return
+
+    extra = float(row["cash_extra"])
+    refund = 0.0
+    if row["method"] == "online":
+        used = min(extra, saved)  # first cancel any unpaid cash top-up
+        extra -= used
+        refund = round(saved - used, 2)
+        if refund > 0:
+            cur.execute(
+                "INSERT INTO trip_fare_refunds (trip_id, payment_intent, amount) "
+                "SELECT %s, payment_intent, %s FROM trip_payments "
+                "WHERE trip_id = %s AND status = 'booked' ORDER BY id DESC LIMIT 1",
+                (trip["id"], refund, trip["id"]),
+            )
+
+    cur.execute(
+        """
+        UPDATE trips SET
+            fare_before_early_end = rider_total,
+            early_refund = %s,
+            rider_total = rider_total - %s,
+            distance_time_fare = GREATEST(distance_time_fare - %s, 0),
+            distance_km = %s, duration_min = %s, cash_extra = %s
+        WHERE id = %s
+        """,
+        (refund, saved, round(saved / (1 + PRICING_GST_RATE), 2),
+         quote["distance_km"], quote["duration_min"], round(extra, 2), trip["id"]),
+    )
+
+
+def early_end_info(cur, trip_code):
+    cur.execute(
+        "SELECT fare_before_early_end, rider_total, early_refund FROM trips WHERE trip_code = %s",
+        (trip_code,),
+    )
+    before, after, refund = cur.fetchone()
+    if before is None:
+        return {"early_end": None}
+    return {"early_end": {"old_fare": money(before), "new_fare": money(after), "refund": money(refund)}}
+
+
 def waiting_info(cur, trip_code):
     cur.execute(
         "SELECT status, waiting_fee, waiting_minutes, "
@@ -6495,6 +6606,7 @@ def driver_active_trip(cur, uid):
     waiting = waiting_info(cur, r[0])
     return {
         "waiting": waiting,
+        **marked_points(cur, r[0]),
         "trip_code": r[0], "status": r[1],
         "pickup": {"address": r[2], "lat": r[3], "lng": r[4]},
         "drop": {"address": r[5], "lat": r[6], "lng": r[7]},
@@ -6563,14 +6675,17 @@ def driver_trip_arrived(conn, uid, trip_code):
         if other_ride_in_progress(cur, uid, trip["id"]):
             return error("Complete your current trip first.", 409)
         if trip["status"] == "accepted":
+            lat, lng = mark_spot(cur, uid)
             if ARRIVE_RADIUS_KM > 0:
-                cur.execute("SELECT lat, lng FROM driver_state WHERE driver_id = %s", (uid,))
-                pos = cur.fetchone()
-                if (not pos or pos[0] is None
-                        or haversine_km(pos[0], pos[1], trip["pickup_lat"], trip["pickup_lng"]) > ARRIVE_RADIUS_KM):
+                if (lat is None
+                        or haversine_km(lat, lng, trip["pickup_lat"], trip["pickup_lng"]) > ARRIVE_RADIUS_KM):
                     conn.rollback()
                     return error("You are too far from the pickup point.", 409)
-            cur.execute("UPDATE trips SET status = 'arrived', arrived_at = NOW() WHERE id = %s", (trip["id"],))
+            cur.execute(
+                "UPDATE trips SET status = 'arrived', arrived_at = NOW(), "
+                "arrived_lat = %s, arrived_lng = %s WHERE id = %s",
+                (lat, lng, trip["id"]),
+            )
         elif trip["status"] != "arrived":
             return error("This trip is not waiting for pickup.", 409)
         payload = driver_active_trip(cur, uid)
@@ -6648,12 +6763,18 @@ def driver_trip_complete(conn, uid, trip_code):
             return error("Trip not found.", 404)
         if trip["status"] != "in_progress":
             return error("Start the trip with the rider's PIN first.", 409)
+        lat, lng = mark_spot(cur, uid)
+        if lat is None:
+            return error("Turn on location to end the trip.", 409)
+        apply_early_end(cur, trip, (lat, lng))
         cur.execute(
             """
-            UPDATE trips SET status = 'completed', completed_at = NOW() WHERE id = %s
+            UPDATE trips SET status = 'completed', completed_at = NOW(),
+                dropped_lat = %s, dropped_lng = %s
+            WHERE id = %s
             RETURNING driver_payout, tip, distance_km, pickup_address, drop_address, rider_total
             """,
-            (trip["id"],),
+            (lat, lng, trip["id"]),
         )
         payout, tip, dist, pickup_addr, drop_addr, rider_total = cur.fetchone()
         cur.execute("SELECT payment_method, waiting_fee, cash_extra FROM trips WHERE id = %s", (trip["id"],))
@@ -6669,12 +6790,18 @@ def driver_trip_complete(conn, uid, trip_code):
         )
         pos, ride_type = _free_driver(cur, uid)
         went_offline = driver_due(cur, uid) > DRIVER_MAX_DUES
+    with conn.cursor() as cur:
+        early = early_end_info(cur, trip_code)
+        marks = marked_points(cur, trip_code)
     conn.commit()
     invalidate_driver_overview(uid)
     _supply_back_online(uid, pos, ride_type)
+    process_partial_refunds()
     return jsonify({
         "ok": True,
         "summary": {
+            **early,
+            **marks,
             "trip_code": trip_code,
             "payment_method": method,
             "collect_cash": money(rider_total) if method == "cash" else money(waiting_fee + cash_extra),
@@ -7033,7 +7160,8 @@ CASE WHEN t.commission_rate IS NULL THEN t.distance_time_fare
 t.surge_amount, t.toll,
 CASE WHEN t.commission_rate IS NULL THEN t.service_fee
      ELSE t.rider_total + t.tip - t.driver_payout END,
-t.cancelled_by, rt.name, r.comment, r.compliments, t.rider_note, t.payment_method, t.rider_total
+t.cancelled_by, rt.name, r.comment, r.compliments, t.rider_note, t.payment_method, t.rider_total,
+t.arrived_lat, t.arrived_lng, t.dropped_lat, t.dropped_lng
 """
 TRIP_SORTS = {
     "newest": f"{TRIP_WHEN} DESC",
@@ -7086,6 +7214,8 @@ def trip_json(r):
         "toll": money(r[19]), "service_fee": money(r[20]), "cancelled_by": r[21],
         "ride_name": r[22] or "", "comment": r[23] or "", "compliments": r[24] or [], "note": r[25] or "",
         "payment_method": r[26], "fare": money(r[27]),
+        "arrived_point": {"lat": r[28], "lng": r[29]} if r[28] is not None else None,
+        "dropped_point": {"lat": r[30], "lng": r[31]} if r[30] is not None else None,
     }
 
 
@@ -7530,6 +7660,10 @@ def ensure_payment_schema(conn):
             """
         )
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS arrived_at TIMESTAMPTZ")
+        for column in ("arrived_lat", "arrived_lng", "dropped_lat", "dropped_lng"):
+            cur.execute(f"ALTER TABLE trips ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION")
+        for column in ("fare_before_early_end", "early_refund"):
+            cur.execute(f"ALTER TABLE trips ADD COLUMN IF NOT EXISTS {column} NUMERIC(10,2)")
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS waiting_minutes INTEGER NOT NULL DEFAULT 0")
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS waiting_fee NUMERIC(10,2) NOT NULL DEFAULT 0")
         for column in ("original_pickup_lat", "original_pickup_lng", "original_drop_lat", "original_drop_lng"):
@@ -8609,7 +8743,11 @@ def ride_edit_confirm(conn, uid, trip_code):
              q["distance_km"], q["duration_min"], round(extra, 2), trip["id"]),
         )
         if rearrive:
-            cur.execute("UPDATE trips SET status = 'accepted', arrived_at = NULL WHERE id = %s", (trip["id"],))
+            cur.execute(
+                "UPDATE trips SET status = 'accepted', arrived_at = NULL, "
+                "arrived_lat = NULL, arrived_lng = NULL WHERE id = %s",
+                (trip["id"],),
+            )
         cur.execute(
             "UPDATE trip_payments SET status = 'expired' WHERE trip_id = %s AND status = 'pending' "
             "AND booking->>'kind' = 'prepay' RETURNING session_id",
@@ -9071,6 +9209,7 @@ def history_trip(cur, uid, trip_code):
     minutes = (r[4] - r[3]).total_seconds() / 60 if r[3] and r[4] else float(r[12] or 0)
     return {
         "code": r[0], "status": r[1], "at": r[2].isoformat(),
+        **marked_points(cur, r[0]),
         "started_at": r[3].isoformat() if r[3] else None,
         "completed_at": r[4].isoformat() if r[4] else None,
         "pickup": {"address": r[5], "lat": r[6], "lng": r[7]},
@@ -9211,7 +9350,7 @@ def ask_gemini(system, turns, schema=None):
              "content": [{"type": "text", "text": t["text"]}]}
             for t in turns
         ],
-        "generation_config": {"thinking_level": "minimal", "max_output_tokens": 2048},
+        "generation_config": {"thinking_level": "low", "max_output_tokens": 2048},
     }
     if schema:
         params["response_format"] = {"type": "text", "mime_type": "application/json", "schema": schema}
@@ -9376,7 +9515,8 @@ def notify_ticket(tid, event, note=""):
 
 
 def open_ticket(tid):
-    notify_ticket(tid, "created")
+    # notify_ticket(tid, "created")
+    return
 
 
 def ensure_support_schema(conn):

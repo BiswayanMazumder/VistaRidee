@@ -67,6 +67,15 @@ const pin = (kind) =>
   })
 
 /* ---------- hooks ---------- */
+const getMarkSpot = () =>
+  new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve({})
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude }),
+      () => resolve({}), // server falls back to the last known position
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 6000 }
+    )
+  })
 const useGps = (enabled) => {
   const [pos, setPos] = useState(null)
   useEffect(() => {
@@ -125,7 +134,7 @@ const useRoute = (from, to, refreshMs) => {
 }
 
 /* ---------- map ---------- */
-const TripMap = ({ driver, pickup, drop, route, fit, fitKey, interactive = true }) => {
+const TripMap = ({ driver, pickup, drop, route, fit, fitKey, arrived, dropped, interactive = true }) => {
   const box = useRef(null)
   const map = useRef(null)
   const group = useRef(null)
@@ -165,7 +174,16 @@ const TripMap = ({ driver, pickup, drop, route, fit, fitKey, interactive = true 
     L.marker([pickup.lat, pickup.lng], { icon: pin('pickup') }).addTo(g)
     L.marker([drop.lat, drop.lng], { icon: pin('drop') }).addTo(g)
     if (driver) L.marker([driver.lat, driver.lng], { icon: pin('car') }).addTo(g)
-  }, [driver, route, pickup.lat, pickup.lng, drop.lat, drop.lng])
+    const mark = (p, color, label) => {
+      if (!p) return
+      L.circleMarker([p.lat, p.lng], { radius: 8, color: '#fff', weight: 3, fillColor: color, fillOpacity: 1 })
+        .bindTooltip(label, { permanent: true, direction: 'top' })
+        .addTo(g)
+    }
+    mark(arrived, '#f59e0b', 'Arrived here')
+    mark(dropped, '#dc2626', 'Dropped here')
+  }, [driver, route, pickup.lat, pickup.lng, drop.lat, drop.lng,
+    arrived?.lat, arrived?.lng, dropped?.lat, dropped?.lng])
 
   useEffect(() => {
     const m = map.current
@@ -418,6 +436,7 @@ const ActiveTrip = ({ trip, queuedTrip, busy, onArrived, onStart, onComplete, on
   return (
     <div className="dtf-trip">
       <TripMap driver={driver} pickup={trip.pickup} drop={trip.drop} route={route} fit={fit}
+        arrived={trip.arrived_point}
         fitKey={`${trip.trip_code}:${stage}:${driver ? 1 : 0}:${pickupKey}:${dropKey}`} />
 
       {changed && (
@@ -791,7 +810,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     if (!trip || busy) return
     setBusy(true)
     try {
-      const r = await tripAction('arrived')
+      const r = await tripAction('arrived', await getMarkSpot())
       tripRef.current = r.trip
       setTrip(r.trip)
     } catch (e) {
@@ -820,13 +839,13 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     if (!trip || busy) return
     setBusy(true)
     try {
-      const r = await tripAction('complete')
+      const r = await tripAction('complete', await getMarkSpot())
       const nextRes = await api('/api/driver/trip/active')
       const nextTrip = nextRes.trip || null
       tripRef.current = nextTrip
       setTrip(nextTrip)
       setQueuedTrip(null)
-      setSummary(r.summary)
+      setSummary({ ...r.summary, pickupPoint: trip.pickup, dropPoint: trip.drop })
       setStatusEvent(nextTrip ? 'on_trip' : 'online')
       cb.current.onChange()
     } catch (e) {
@@ -896,6 +915,22 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
               {summary.distance_km} km{summary.tip > 0 ? ` • includes ${money(summary.tip)} tip` : ''}
             </p>
             <p className="dtf-muted">{summary.pickup} → {summary.drop}</p>
+            {summary.dropped_point && (
+              <>
+                <div className="dtf-offer-map">
+                  <TripMap
+                    pickup={summary.pickupPoint} drop={summary.dropPoint} interactive={false}
+                    arrived={summary.arrived_point} dropped={summary.dropped_point}
+                    fit={[
+                      [summary.dropPoint.lat, summary.dropPoint.lng],
+                      [summary.dropped_point.lat, summary.dropped_point.lng],
+                    ]}
+                    fitKey={summary.trip_code}
+                  />
+                </div>
+                <p className="dtf-muted">Dropped {fmtDist(summary.dropped_point.gap_m)} from the booked drop-off</p>
+              </>
+            )}
             {summary.waiting_fee > 0 && (
               <p className="dtf-muted">Fare includes {money(summary.waiting_fee)} waiting charge</p>
             )}
