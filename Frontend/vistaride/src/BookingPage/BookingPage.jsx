@@ -621,7 +621,7 @@ const BookingPage = () => {
     let cancelled = false
 
     fetch(
-      `https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lng}¤t=temperature_2m,weather_code`,
+      `https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lng}&current=temperature_2m,weather_code`,
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : null))
