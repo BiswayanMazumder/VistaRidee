@@ -6036,6 +6036,7 @@ def trip_details(cur, trip):
     billed_wait = waiting["fee"] if trip["status"] in ("in_progress", "completed") else 0
     return {
         "waiting": waiting,
+        **coin_info(cur, trip["id"]),
         **trip_edit_info(cur, trip),
         **marked_points(cur, trip["trip_code"]),
         **early_end_info(cur, trip["trip_code"]),
@@ -6588,7 +6589,7 @@ def driver_active_trip(cur, uid):
                rt.name, ru.username,
                (SELECT ROUND(AVG(stars), 2) FROM trip_ratings WHERE ratee_id = t.rider_id),
                (SELECT COUNT(*) FROM trips x WHERE x.rider_id = t.rider_id AND x.status = 'completed'),
-               ds.lat, ds.lng, t.payment_method, t.rider_total, t.cash_extra
+               ds.lat, ds.lng, t.payment_method, t.rider_total, t.cash_extra, t.coins_used
         FROM trips t
         JOIN app_users ru ON ru.id = t.rider_id
         LEFT JOIN ride_types rt ON rt.slug = t.ride_type
@@ -6617,7 +6618,8 @@ def driver_active_trip(cur, uid):
         "rider_trips": int(r[17] or 0),
         "driver_lat": r[18], "driver_lng": r[19],
         "payment_method": r[20],
-        "collect_cash": money(r[21]) if r[20] == "cash" else money(waiting["fee"] + float(r[22])),
+        "collect_cash": (money(max((r[21] or 0) - r[23], 0)) if r[20] == "cash"
+                         else money(waiting["fee"] + float(r[22]))),
     }
     
 
@@ -6683,7 +6685,8 @@ def driver_trip_arrived(conn, uid, trip_code):
                     return error("You are too far from the pickup point.", 409)
             cur.execute(
                 "UPDATE trips SET status = 'arrived', arrived_at = NOW(), "
-                "arrived_lat = %s, arrived_lng = %s WHERE id = %s",
+                "arrived_lat = %s, arrived_lng = %s, "
+                "arrived_pickup_lat = pickup_lat, arrived_pickup_lng = pickup_lng WHERE id = %s",
                 (lat, lng, trip["id"]),
             )
         elif trip["status"] != "arrived":
@@ -6777,12 +6780,13 @@ def driver_trip_complete(conn, uid, trip_code):
             (lat, lng, trip["id"]),
         )
         payout, tip, dist, pickup_addr, drop_addr, rider_total = cur.fetchone()
-        cur.execute("SELECT payment_method, waiting_fee, cash_extra FROM trips WHERE id = %s", (trip["id"],))
-        method, waiting_fee, cash_extra = cur.fetchone()
+        cur.execute("SELECT payment_method, waiting_fee, cash_extra, coins_used FROM trips WHERE id = %s",
+                    (trip["id"],))
+        method, waiting_fee, cash_extra, coins_used = cur.fetchone()
         if method == "online":
             entry, amount = "trip", payout - tip - waiting_fee - cash_extra
         else:  # driver already holds the cash, so he owes the commission
-            entry, amount = "fee", -((rider_total or 0) - (payout - tip))
+            entry, amount = "fee", -((rider_total or 0) - coins_used - (payout - tip))
         cur.execute(
             "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
@@ -6804,7 +6808,8 @@ def driver_trip_complete(conn, uid, trip_code):
             **marks,
             "trip_code": trip_code,
             "payment_method": method,
-            "collect_cash": money(rider_total) if method == "cash" else money(waiting_fee + cash_extra),
+            "collect_cash": (money(max((rider_total or 0) - coins_used, 0)) if method == "cash"
+                             else money(waiting_fee + cash_extra)),
             "waiting_fee": money(waiting_fee),
             "fare": money(rider_total if rider_total is not None else payout),
             "payout": money(payout), "tip": money(tip),
@@ -7670,6 +7675,21 @@ def ensure_payment_schema(conn):
             cur.execute(f"ALTER TABLE trips ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION")
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS cash_extra NUMERIC(10,2) NOT NULL DEFAULT 0")
         cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS edit_count INTEGER NOT NULL DEFAULT 0")
+        # pickup as it was when the driver tapped Arrived (the rider can move it slightly afterwards)
+        for column in ("arrived_pickup_lat", "arrived_pickup_lng"):
+            cur.execute(f"ALTER TABLE trips ADD COLUMN IF NOT EXISTS {column} DOUBLE PRECISION")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS waiting_disputes (
+                trip_id BIGINT PRIMARY KEY REFERENCES trips(id) ON DELETE CASCADE,
+                status TEXT NOT NULL CHECK (status IN ('refunded','manual_pending')),
+                waiting_fee NUMERIC(10,2) NOT NULL,
+                driver_debit NUMERIC(10,2) NOT NULL,
+                gap_m INTEGER NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS driver_push_subscriptions (
@@ -7692,6 +7712,7 @@ def ensure_payment_schema(conn):
             )
             """
         )
+        ensure_coin_schema(cur)
     conn.commit()
     log.info("startup: payment schema ready")
 
@@ -7849,9 +7870,12 @@ def payment_checkout(conn, uid):
             return error("You already have an active ride.", 409)
 
     path = data.get("return_path")
+    with conn.cursor() as cur:
+        coins = coins_for_fare(cur, uid, chosen["fare"], STRIPE_MIN_INR)
+    payable = round(float(chosen["fare"]) - coins, 2)
     session = new_checkout(
         "Vistaride trip",
-        chosen["fare"],
+        payable,
         return_url(path, "pay=success&session_id={CHECKOUT_SESSION_ID}"),
         return_url(path, "pay=cancelled"),
         g.session_user.get("email"),
@@ -7863,11 +7887,12 @@ def payment_checkout(conn, uid):
         "drop": {"lat": d[0], "lng": d[1], "address": str(drop.get("address") or "Dropoff location")[:300]},
         "route": route,
         "chosen": chosen,
+        "coins": coins,
     }
     with conn.cursor() as cur:
         cur.execute(
             "INSERT INTO trip_payments (rider_id, session_id, amount, booking) VALUES (%s, %s, %s, %s)",
-            (uid, session.id, chosen["fare"], Json(booking)),
+            (uid, session.id, payable, Json(booking)),
         )
     conn.commit()
     return jsonify({"ok": True, "url": session.url})
@@ -7946,7 +7971,20 @@ def payment_confirm(conn, uid):
             process_refunds()
             return jsonify({"ok": True, "status": "refunded"})
 
+        coins = booking.get("coins") or 0
+        lock_coins(cur, uid)
+        if coins > coin_balance(cur, uid):  # coins were spent elsewhere meanwhile
+            cur.execute(
+                "UPDATE trip_payments SET status = 'refund_due', payment_intent = %s, updated_at = NOW() "
+                "WHERE id = %s",
+                (session.payment_intent, pay_id),
+            )
+            conn.commit()
+            process_refunds()
+            return jsonify({"ok": True, "status": "refunded"})
+
         trip = insert_online_trip(cur, uid, booking)
+        redeem_coins(cur, uid, trip["id"], coins)
         cur.execute(
             "UPDATE trip_payments SET status = 'booked', trip_id = %s, payment_intent = %s, "
             "updated_at = NOW() WHERE id = %s",
@@ -7985,7 +8023,7 @@ def apply_prepayment(cur, session_id):
     if session.payment_status != "paid":
         return "unpaid"
 
-    cur.execute("SELECT payment_method, rider_total - waiting_fee FROM trips WHERE id = %s", (trip["id"],))
+    cur.execute("SELECT payment_method, rider_total - waiting_fee - coins_used FROM trips WHERE id = %s", (trip["id"],))
     method, fare = cur.fetchone()
     # trip ended, or already paid by another session: give the money back
     usable = (trip["status"] in ACTIVE_TRIP_STATUSES and method == "cash"
@@ -8020,10 +8058,12 @@ def ride_prepay(conn, uid, trip_code):
             return error("Ride not found.", 404)
         if trip["status"] not in ACTIVE_TRIP_STATUSES:
             return error("This ride can no longer be paid online.", 409)
-        cur.execute("SELECT payment_method, rider_total - waiting_fee FROM trips WHERE id = %s", (trip["id"],))
+        cur.execute("SELECT payment_method, rider_total - waiting_fee - coins_used FROM trips WHERE id = %s", (trip["id"],))
         method, fare = cur.fetchone()
         if method != "cash":
             return error("This ride is already paid.", 409)
+        if float(fare) < STRIPE_MIN_INR:
+            return error("This amount is too small to pay online. Please pay in cash.", 409)
 
         # reuse an unfinished checkout instead of opening a second one
         cur.execute(
@@ -9206,6 +9246,10 @@ def history_trip(cur, uid, trip_code):
     tip = money(r[19])
     if tip:
         rows.append({"label": "Tip", "amount": tip})
+    cur.execute("SELECT coins_used FROM trips WHERE trip_code = %s", (r[0],))
+    used = money(cur.fetchone()[0]) if done else 0
+    if used:
+        rows.append({"label": "Vista Coins used", "amount": -used})
     minutes = (r[4] - r[3]).total_seconds() / 60 if r[3] and r[4] else float(r[12] or 0)
     return {
         "code": r[0], "status": r[1], "at": r[2].isoformat(),
@@ -9215,7 +9259,7 @@ def history_trip(cur, uid, trip_code):
         "pickup": {"address": r[5], "lat": r[6], "lng": r[7]},
         "drop": {"address": r[8], "lat": r[9], "lng": r[10]},
         "distance_km": money(r[11]), "duration_min": round(minutes),
-        "total": round(total + tip, 2), "breakdown": rows,
+        "total": round(total + tip - used, 2), "breakdown": rows,
         "payment_method": r[21], "ride_name": r[22] or "Ride",
         "driver": {
             "name": r[23], "avatar_url": r[24] or "", "vehicle": r[25] or "", "plate": r[26] or "",
@@ -9727,6 +9771,317 @@ def create_help_ticket(conn, uid, trip_code, base_subject, turns, action):
     return f"VRT{tid:06d}"
 
 
+WAITING_DISPUTE_RADIUS_M = int(os.getenv("WAITING_DISPUTE_RADIUS_M") or "100")
+
+
+COIN_MAX_SHARE = float(os.getenv("COIN_MAX_SHARE") or "0.5")
+STRIPE_MIN_INR = 30
+
+
+def ensure_coin_schema(cur):
+    cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS coins_used NUMERIC(10,2) NOT NULL DEFAULT 0")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS rider_coin_ledger (
+            id BIGSERIAL PRIMARY KEY,
+            rider_id BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+            trip_id BIGINT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+            entry_type TEXT NOT NULL CHECK (entry_type IN ('waiting_refund','redeem','redeem_return')),
+            amount NUMERIC(10,2) NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (trip_id, entry_type)
+        )
+    """)
+    # Gives coins back on ANY cancellation, or if the final fare drops below the coins used
+    cur.execute("""
+        CREATE OR REPLACE FUNCTION return_trip_coins() RETURNS trigger AS $$
+        DECLARE back NUMERIC(10,2) := 0;
+        BEGIN
+            IF NEW.status = 'cancelled' THEN
+                back := NEW.coins_used;
+            ELSIF NEW.status = 'completed' THEN
+                back := GREATEST(NEW.coins_used - GREATEST(COALESCE(NEW.rider_total, 0) - NEW.waiting_fee, 0), 0);
+            END IF;
+            IF back > 0 THEN
+                INSERT INTO rider_coin_ledger (rider_id, trip_id, entry_type, amount)
+                VALUES (NEW.rider_id, NEW.id, 'redeem_return', back)
+                ON CONFLICT DO NOTHING;
+                NEW.coins_used := NEW.coins_used - back;
+            END IF;
+            RETURN NEW;
+        END $$ LANGUAGE plpgsql
+    """)
+    cur.execute("DROP TRIGGER IF EXISTS trg_return_trip_coins ON trips")
+    cur.execute("""
+        CREATE TRIGGER trg_return_trip_coins BEFORE UPDATE OF status ON trips
+        FOR EACH ROW WHEN (OLD.status IS DISTINCT FROM NEW.status AND NEW.coins_used > 0)
+        EXECUTE FUNCTION return_trip_coins()
+    """)
+
+
+def coin_balance(cur, rider_id):
+    cur.execute("SELECT COALESCE(SUM(amount), 0) FROM rider_coin_ledger WHERE rider_id = %s", (rider_id,))
+    return cur.fetchone()[0]
+
+
+def lock_coins(cur, rider_id):
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (7274040000000 + rider_id,))
+
+
+def coins_for_fare(cur, rider_id, fare, min_payable=0):
+    lock_coins(cur, rider_id)
+    fare = float(fare or 0)
+    usable = min(float(coin_balance(cur, rider_id)), fare * COIN_MAX_SHARE, fare - min_payable)
+    return max(0, math.floor(usable))
+
+
+def redeem_coins(cur, rider_id, trip_id, coins):
+    if coins <= 0:
+        return
+    cur.execute(
+        "INSERT INTO rider_coin_ledger (rider_id, trip_id, entry_type, amount) VALUES (%s, %s, 'redeem', %s)",
+        (rider_id, trip_id, -coins),
+    )
+    cur.execute("UPDATE trips SET coins_used = %s WHERE id = %s", (coins, trip_id))
+
+
+def coin_info(cur, trip_id):
+    cur.execute(
+        "SELECT coins_used, GREATEST(COALESCE(rider_total, 0) - coins_used, 0) FROM trips WHERE id = %s",
+        (trip_id,),
+    )
+    used, payable = cur.fetchone()
+    return {"coins_used": money(used), "payable": money(payable)}
+
+
+@app.get("/api/rides/coins")
+@rider_db
+def rider_coins(conn, uid):
+    with conn.cursor() as cur:
+        balance = coin_balance(cur, uid)
+    return no_store({"ok": True, "balance": money(balance)})
+
+
+def coin_refund_details(cur, trip_id, rider_id):
+    """Full A to Z record of a coin refund, used by both the app and the email."""
+    cur.execute(
+        """
+        SELECT t.trip_code, t.pickup_address, t.drop_address,
+               COALESCE(t.arrived_pickup_lat, t.pickup_lat), COALESCE(t.arrived_pickup_lng, t.pickup_lng),
+               t.arrived_lat, t.arrived_lng, t.arrived_at, t.started_at, t.completed_at,
+               t.waiting_minutes, t.payment_method, t.rider_total,
+               d.waiting_fee, d.gap_m, l.amount, l.created_at
+        FROM trips t
+        JOIN waiting_disputes d ON d.trip_id = t.id
+        JOIN rider_coin_ledger l ON l.trip_id = t.id AND l.entry_type = 'waiting_refund'
+        WHERE t.id = %s
+        """,
+        (trip_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    (code, pickup, drop, plat, plng, alat, alng, arrived, started, completed,
+     minutes, method, total, fee, gap_m, coins, credited) = row
+    waited = int((started - arrived).total_seconds()) if started and arrived else 0
+    balance = coin_balance(cur, rider_id)
+    return {
+        "reference": f"VCR{trip_id:08d}",
+        "coins": money(coins),
+        "balance": money(balance),
+        "reason": f"The driver marked arrival {gap_m} m away from your pickup point, "
+                  f"more than the {WAITING_DISPUTE_RADIUS_M} m allowed.",
+        "sections": [
+            {"title": "Trip", "rows": [
+                ["Trip ID", code],
+                ["Pickup", pickup],
+                ["Dropoff", drop],
+                ["Completed", _ist_text(completed)],
+                ["Payment method", method.capitalize()],
+            ]},
+            {"title": "Location check", "rows": [
+                ["Your pickup point", f"{plat:.5f}, {plng:.5f}"],
+                ["Driver marked arrival at", f"{alat:.5f}, {alng:.5f}"],
+                ["Distance between them", f"{gap_m} m"],
+                ["Allowed distance", f"{WAITING_DISPUTE_RADIUS_M} m"],
+            ]},
+            {"title": "Waiting time", "rows": [
+                ["Driver arrived", _ist_text(arrived)],
+                ["Trip started", _ist_text(started)],
+                ["Total wait", f"{waited // 60} min {waited % 60} sec"],
+                ["Free waiting", f"{WAIT_FREE_MIN} min"],
+                ["Charged time", f"{minutes} min"],
+                ["Rate", f"{_rupees(WAIT_RATE_PER_MIN)} per min"],
+            ]},
+            {"title": "Refund", "rows": [
+                ["Reference", f"VCR{trip_id:08d}"],
+                ["Fare before refund", _rupees((total or 0) + fee)],
+                ["Waiting charge refunded", _rupees(fee)],
+                ["Fare after refund", _rupees(total or 0)],
+                ["Refunded as", f"{coins:.0f} Vista Coins (1 coin = ₹1)"],
+                ["Credited on", _ist_text(credited)],
+                ["Current coin balance", f"{balance:.0f} Vista Coins"],
+            ]},
+        ],
+        "usage": f"Coins are applied automatically to your next ride, up to "
+                 f"{COIN_MAX_SHARE:.0%} of the fare. No code is needed. Online payments must be "
+                 f"at least {_rupees(STRIPE_MIN_INR)} after coins. If that ride is cancelled, the coins come back.",
+    }
+
+
+def send_coin_refund_email(to_email, d):
+    """Background thread. Never raises."""
+    try:
+        api_key = os.getenv("RESEND_API_KEY")
+        if not api_key or not to_email:
+            log.warning("coin email: missing API key or recipient")
+            return
+        sections = "".join(
+            f'<h3 style="margin:24px 0 4px">{escape(s["title"])}</h3>{email_rows(s["rows"])}'
+            for s in d["sections"]
+        )
+        html = (
+            '<div style="font-family:Helvetica,Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#000">'
+            '<b style="font-size:20px">Vistaride</b>'
+            f'<h1 style="font-size:28px">{d["coins"]:.0f} Vista Coins added</h1>'
+            f'<p style="color:#555">{escape(d["reason"])}</p>{sections}'
+            f'<h3>How to use your coins</h3>{email_block(d["usage"])}'
+            f'<p><a href="{FRONTEND_URL}/go/activity" style="display:block;background:#000;color:#fff;'
+            'text-align:center;padding:14px;border-radius:8px;text-decoration:none">View your trip</a></p></div>'
+        )
+        res = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"from": os.getenv("RESEND_FROM") or "Vistaride <help@vantedgee.me>",
+                  "to": [to_email],
+                  "subject": f"[{d['reference']}] Waiting charge refunded as Vista Coins",
+                  "html": html},
+            timeout=15,
+        )
+        log.warning("coin email: status=%s body=%s", res.status_code, res.text[:300])
+        res.raise_for_status()
+    except Exception:
+        log.exception("coin email: failed to send")
+
+
+def waiting_reply(reply, action="chat", ticket_id=None, refund=None):
+    return jsonify({"ok": True, "reply": reply, "action": action, "ticket_id": ticket_id,
+                    "refund": refund, "email": g.session_user.get("email")})
+
+
+def waiting_ticket(conn, uid, trip_code, turns, reply):
+    ticket_id = create_help_ticket(
+        conn, uid, trip_code, "Fare or billing issue: Waiting charge refund",
+        turns + [{"role": "model", "text": reply}], "ticket")
+    return waiting_reply(reply, "ticket", ticket_id)
+
+
+def credit_waiting_coins(cur, uid, trip_id, fee):
+    lock_coins(cur, uid)
+    cur.execute(
+        "INSERT INTO rider_coin_ledger (rider_id, trip_id, entry_type, amount) "
+        "VALUES (%s, %s, 'waiting_refund', %s) ON CONFLICT DO NOTHING",
+        (uid, trip_id, fee),
+    )
+
+
+def handle_waiting_dispute(conn, uid, trip_code, turns):
+    with conn.cursor() as cur:
+        trip = lock_trip(cur, trip_code)  # stops two messages refunding twice
+        if not trip or trip["rider_id"] != uid:
+            return error("Trip not found.", 404)
+
+        cur.execute("SELECT status, waiting_fee FROM waiting_disputes WHERE trip_id = %s", (trip["id"],))
+        done = cur.fetchone()
+        if done:
+            pending = done[0] == "manual_pending"
+            if pending:  # approved earlier but never paid: pay it in coins now
+                credit_waiting_coins(cur, uid, trip["id"], done[1])
+                cur.execute("UPDATE waiting_disputes SET status = 'refunded' WHERE trip_id = %s", (trip["id"],))
+            details = coin_refund_details(cur, trip["id"], uid)
+            conn.commit()
+            if not details:  # refunded to the card before coins existed
+                return waiting_reply(f"The waiting charge of {_rupees(done[1])} for this trip "
+                                     "has already been refunded to your payment method.")
+            if pending:
+                _pool.submit(send_coin_refund_email, g.session_user.get("email"), details)
+            return waiting_reply("Here are the full details of your waiting charge refund.",
+                                 "refunded", refund=details)
+
+        cur.execute(
+            """
+            SELECT waiting_fee, waiting_minutes, arrived_at, started_at, pickup_address,
+                   COALESCE(arrived_pickup_lat, pickup_lat), COALESCE(arrived_pickup_lng, pickup_lng),
+                   arrived_lat, arrived_lng, commission_rate
+            FROM trips WHERE id = %s
+            """,
+            (trip["id"],),
+        )
+        (fee, minutes, arrived_at, started_at, address,
+         plat, plng, alat, alng, rate) = cur.fetchone()
+
+        if trip["status"] != "completed" or fee <= 0:
+            conn.rollback()
+            return waiting_reply("No waiting charge was billed on this trip, so there is nothing to refund.")
+
+        if alat is None or alng is None:
+            conn.rollback()
+            return waiting_ticket(conn, uid, trip_code, turns,
+                                  "We couldn't find the driver's arrival location for this trip, "
+                                  "so our support team will check it.")
+
+        gap_m = round(haversine_km(plat, plng, alat, alng) * 1000)
+        waited = int((started_at - arrived_at).total_seconds()) if started_at and arrived_at else 0
+
+        if gap_m <= WAITING_DISPUTE_RADIUS_M:
+            conn.rollback()
+            return waiting_reply(
+                "A refund is not possible. Our records show the driver arrived at your pickup point.\n\n"
+                f"Trip: {trip_code}\n"
+                f"Pickup: {address}\n"
+                f"Pickup location: {plat:.5f}, {plng:.5f}\n"
+                f"Driver arrival location: {alat:.5f}, {alng:.5f}\n"
+                f"Distance between them: {gap_m} m (allowed: {WAITING_DISPUTE_RADIUS_M} m)\n"
+                f"Arrived: {_ist_text(arrived_at)}\n"
+                f"Trip started: {_ist_text(started_at)}\n"
+                f"Total wait: {waited // 60} min {waited % 60} sec\n"
+                f"Free waiting: {WAIT_FREE_MIN} min\n"
+                f"Chargeable: {minutes} min\n"
+                f"Waiting charge: {_rupees(fee)}\n\n"
+                "If you still disagree, choose Contact customer support."
+            )
+
+        # Commission was already taken on the fee, so the driver is debited only their share
+        debit = (fee * (1 - (rate or 0))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        cur.execute(
+            "INSERT INTO waiting_disputes (trip_id, status, waiting_fee, driver_debit, gap_m) "
+            "VALUES (%s, 'refunded', %s, %s, %s)",
+            (trip["id"], fee, debit, gap_m),
+        )
+        credit_waiting_coins(cur, uid, trip["id"], fee)
+        cur.execute(
+            "UPDATE trips SET rider_total = rider_total - %s, waiting_fee = 0 WHERE id = %s",
+            (fee, trip["id"]),
+        )
+        cur.execute(
+            "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
+            "VALUES (%s, 'adjustment', %s, %s)",
+            (trip["driver_id"], -debit, trip["id"]),
+        )
+        cur.execute(
+            "INSERT INTO notifications (user_id, kind, title, body) VALUES (%s, 'payment', %s, %s)",
+            (trip["driver_id"], "Waiting charge reversed",
+             f"Trip {trip_code}: you marked arrival {gap_m} m from the pickup. "
+             f"₹{debit} was deducted from your wallet."),
+        )
+        enforce_dues_limit(cur, trip["driver_id"])
+        details = coin_refund_details(cur, trip["id"], uid)
+    conn.commit()
+    invalidate_driver_overview(trip["driver_id"])
+    _pool.submit(send_coin_refund_email, g.session_user.get("email"), details)
+    return waiting_reply(f"Your refund is done. {details['coins']:.0f} Vista Coins were added to your account.",
+                         "refunded", refund=details)
+
+
 @app.post("/api/rides/history/<trip_code>/help/assist")
 @rider_db
 def rider_history_assist(conn, uid, trip_code):
@@ -9744,6 +10099,9 @@ def rider_history_assist(conn, uid, trip_code):
     conn.rollback()
     if not t:
         return error("Trip not found.", 404)
+
+    if (topic, issue_id) == ("billing", "waiting"):
+        return handle_waiting_dispute(conn, uid, trip_code, turns)
 
     if (topic, issue_id) in URGENT_ISSUES:
         action = "agent"

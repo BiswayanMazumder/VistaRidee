@@ -73,3 +73,10 @@ dialog.hm footer div { margin-top: 0; }
 dialog.hm .hm-chat + footer div { margin-top: 10px; }
 dialog.hm .hm-primary, dialog.hm .hm-secondary { border-radius: 8px; }
 dialog.hm .hm-secondary { background: #fff; border: 1px solid #ddd; }
+.hm-refund { flex-shrink: 0; border: 1px solid #e2e2e2; border-radius: 12px; padding: 16px; }
+.hm-refund h4 { margin: 0 0 8px; font-size: 20px; }
+.hm-refund h5 { margin: 16px 0 4px; font-size: 14px; }
+.hm-refund dl { margin: 0; }
+.hm-refund dl div { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; border-bottom: 1px solid #eee; }
+.hm-refund dt { color: #6b6b6b; }
+.hm-refund dd { margin: 0; text-align: right; font-weight: 600; overflow-wrap: anywhere; }

@@ -37,6 +37,7 @@ const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [ticket, setTicket] = useState(null)
+  const [refund, setRefund] = useState(null)
 
   useEffect(() => {
     if (!ref.current.open) ref.current.showModal()
@@ -45,9 +46,11 @@ const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
       .catch((e) => setErr(e.message))
   }, [topic])
 
-  useEffect(() => { endRef.current?.scrollIntoView({ block: 'nearest' }) }, [chat, busy, err, ticket])
+  useEffect(() => { endRef.current?.scrollIntoView({ block: 'nearest' }) }, [chat, busy, err, ticket, refund])
 
-  const reasons = topic === 'billing' && issue && /more than|higher/i.test(issue.label) ? REASONS : []
+  const reasons = topic !== 'billing' || !issue ? []
+    : issue.id === 'waiting' ? ['Check my waiting charge']
+    : /more than|higher/i.test(issue.label) ? REASONS : []
 
   const send = async (value = text) => {
     const msg = value.trim()
@@ -63,6 +66,9 @@ const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
       if (r.ticket_id) {
         setTicket(r)
         onRaised?.(`Ticket ${r.ticket_id} raised.`)
+      } else if (r.action === 'refunded') {
+        setRefund(r.refund ? { ...r.refund, email: r.email } : null)
+        onRaised?.('Waiting charge refunded.')
       }
     } catch (e) {
       setChat(chat)
@@ -79,7 +85,7 @@ const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
     }
   }
 
-  const back = () => { setIssue(null); setChat([]); setText(''); setErr('') }
+  const back = () => { setIssue(null); setChat([]); setText(''); setErr(''); setRefund(null) }
 
   return (
     <dialog ref={ref} className="hm" onClose={onClose} aria-labelledby="hm-title">
@@ -107,7 +113,7 @@ const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
             {!chat.length && reasons.map((r) => (
               <button key={r} className="hm-secondary" onClick={() => send(r)}>{r}</button>
             ))}
-            {chat.map((m, i) => <p key={i} className={m.role}>{m.text}</p>)}
+            {chat.map((m, i) => <p key={i} className={m.role} style={{ whiteSpace: 'pre-wrap' }}>{m.text}</p>)}
             {busy && (
               <p className="model hm-typing" role="status" aria-label="Assistant is typing">
                 <i /><i /><i />
@@ -119,11 +125,30 @@ const HelpModal = ({ tripCode, trip, topic, title, onClose, onRaised }) => {
                 {ticket.email && ` Updates go to ${ticket.email}.`}
               </p>
             )}
+            {refund && (
+              <section className="hm-refund" role="status">
+                <h4>{refund.coins} Vista Coins added</h4>
+                <p>{refund.reason}</p>
+                {refund.sections.map((s) => (
+                  <div key={s.title}>
+                    <h5>{s.title}</h5>
+                    <dl>
+                      {s.rows.map(([label, value]) => (
+                        <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+                      ))}
+                    </dl>
+                  </div>
+                ))}
+                <h5>How to use your coins</h5>
+                <p>{refund.usage}</p>
+                {refund.email && <small>These details are being emailed to {refund.email}.</small>}
+              </section>
+            )}
             {err && <p className="hm-error" role="alert">{err}</p>}
             <span ref={endRef} />
           </div>
           <footer>
-            {ticket ? (
+            {ticket || refund ? (
               <div>
                 <button className="hm-primary" onClick={() => ref.current.close()}>Done</button>
               </div>
