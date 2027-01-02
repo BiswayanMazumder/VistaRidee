@@ -67,14 +67,17 @@ const pin = (kind) =>
   })
 
 /* ---------- hooks ---------- */
-const getMarkSpot = () =>
+const getMarkSpot = (lastFix) =>
   new Promise((resolve) => {
-    if (!navigator.geolocation) return resolve({})
-    navigator.geolocation.getCurrentPosition(
-      (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude }),
-      () => resolve({}), // server falls back to the last known position
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 6000 }
-    )
+    const fallback = lastFix || {} // if empty, server uses its last known position
+    if (!navigator.geolocation) return resolve(fallback)
+    const read = (enableHighAccuracy, maximumAge, onFail) =>
+      navigator.geolocation.getCurrentPosition(
+        (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude }),
+        onFail,
+        { enableHighAccuracy, maximumAge, timeout: 8000 }
+      )
+    read(true, 5000, () => read(false, 60000, () => resolve(fallback)))
   })
 const useGps = (enabled) => {
   const [pos, setPos] = useState(null)
@@ -599,7 +602,7 @@ const ActiveTrip = ({ trip, queuedTrip, busy, onArrived, onStart, onComplete, on
           </div>
 
           {stage === 'accepted' && (
-            <SwipeButton label={busy ? 'Updating…' : 'Slide when you arrive'} disabled={busy} onDone={onArrived} />
+            <SwipeButton label={busy ? 'Updating…' : 'Slide when you arrive'} disabled={busy} onDone={() => onArrived(gps)} />
           )}
 
           {stage === 'arrived' && (
@@ -627,7 +630,7 @@ const ActiveTrip = ({ trip, queuedTrip, busy, onArrived, onStart, onComplete, on
           )}
 
           {stage === 'in_progress' && (
-            <SwipeButton label="Slide to complete trip" disabled={busy} onDone={onComplete} />
+            <SwipeButton label="Slide to complete trip" disabled={busy} onDone={() => onComplete(gps)} />
           )}
         </div>
       </section>
@@ -806,11 +809,11 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     return r
   }
 
-  const arrived = async () => {
+  const arrived = async (lastFix) => {
     if (!trip || busy) return
     setBusy(true)
     try {
-      const r = await tripAction('arrived', await getMarkSpot())
+      const r = await tripAction('arrived', await getMarkSpot(lastFix))
       tripRef.current = r.trip
       setTrip(r.trip)
     } catch (e) {
@@ -835,11 +838,11 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
     }
   }
 
-  const complete = async () => {
+  const complete = async (lastFix) => {
     if (!trip || busy) return
     setBusy(true)
     try {
-      const r = await tripAction('complete', await getMarkSpot())
+      const r = await tripAction('complete', await getMarkSpot(lastFix))
       const nextRes = await api('/api/driver/trip/active')
       const nextTrip = nextRes.trip || null
       tripRef.current = nextTrip
@@ -938,7 +941,7 @@ const DriverTripFlow = ({ online, acceptancePct, onChange, onNotice }) => {
               <strong>
                 {summary.collect_cash > 0
                   ? `Collect ${money(summary.collect_cash)} in cash`
-                  : 'Paid online. Do not collect cash.'}
+                  : 'Already paid. Do not collect cash.'}
               </strong>
             </p>
             <button type="button" className="dtf-primary" onClick={() => { setSummary(null); cb.current.onChange() }}>

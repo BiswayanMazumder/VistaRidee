@@ -650,17 +650,20 @@ const TripLivePage = () => {
                   <div className="vl-fare">
                     {trip.payment_method === 'online'
                       ? <span className="vl-paid">✓ Paid online</span>
-                      : <span>Pay cash to driver</span>}
-                    <b>₹{(trip.payment_method === 'online' ? trip.fare - billedWait : trip.fare).toFixed(2)}</b>
+                      : trip.payable > 0
+                        ? <span>Pay cash to driver</span>
+                        : <span className="vl-paid">✓ Paid with Vista Coins</span>}
+                    <b>₹{(trip.payment_method === 'online' ? trip.fare - billedWait : trip.payable).toFixed(2)}</b>
                   </div>
-                  {trip.payment_method === 'cash' && (
+                  {trip.coins_used > 0 && <span className="vl-small">Vista Coins used: ₹{trip.coins_used.toFixed(2)}</span>}
+                  {trip.payment_method === 'cash' && trip.payable - billedWait >= 30 && (
                     <div className="vl-prepay">
                       <div>
                         <b>Skip the cash</b>
                         <span>{billedWait > 0 ? 'Waiting charge stays cash' : 'Pay the fare online now'}</span>
                       </div>
                       <button onClick={payNow} disabled={paying}>
-                        {paying ? 'Opening…' : `Pay ₹${(trip.fare - billedWait).toFixed(2)}`}
+                        {paying ? 'Opening…' : `Pay ₹${(trip.payable - billedWait).toFixed(2)}`}
                       </button>
                     </div>
                   )}

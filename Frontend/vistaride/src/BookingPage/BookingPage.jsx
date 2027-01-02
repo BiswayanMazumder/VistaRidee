@@ -998,8 +998,11 @@ const BookingPage = () => {
       if (payMethod === 'online') {
         setPaying(true)
         const pay = await apiPost('/api/payments/checkout', { ...booking, return_path: window.location.pathname })
-        window.location.assign(pay.url)
-        return
+        if (!pay.covered) {
+          window.location.assign(pay.url)
+          return
+        }
+        setPaying(false) // coins cover everything, so book directly below
       }
       const data = await apiPost('/api/rides/request', booking)
       setTripCode(data.trip_code)

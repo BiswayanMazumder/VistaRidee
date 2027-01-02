@@ -6129,6 +6129,7 @@ def ride_request(conn, uid):
             ),
         )
         trip = lock_trip(cur, trip_code)
+        redeem_coins(cur, uid, trip["id"], coins_for_fare(cur, uid, chosen.get("fare")))
         advance_dispatch(cur, trip)
     conn.commit()
 
@@ -6487,6 +6488,25 @@ def marked_points(cur, trip_code):
 EARLY_END_RADIUS_KM = float(os.getenv("EARLY_END_RADIUS_KM") or "0.3")
 
 
+def queue_fare_refund(cur, trip_id, wanted):
+    """Queues a card refund, capped at what the card paid. Returns the amount."""
+    cur.execute(
+        "SELECT payment_intent, amount - COALESCE((SELECT SUM(amount) FROM trip_fare_refunds "
+        "WHERE trip_id = %s), 0) FROM trip_payments "
+        "WHERE trip_id = %s AND status = 'booked' ORDER BY id DESC LIMIT 1",
+        (trip_id, trip_id),
+    )
+    row = cur.fetchone()
+    amount = round(min(wanted, float(row[1])), 2) if row else 0.0
+    if amount <= 0:
+        return 0.0
+    cur.execute(
+        "INSERT INTO trip_fare_refunds (trip_id, payment_intent, amount) VALUES (%s, %s, %s)",
+        (trip_id, row[0], amount),
+    )
+    return amount
+
+
 def apply_early_end(cur, trip, point):
     """Lowers the fare if the trip ended short of the drop. Call with the trip row locked."""
     row = trip_edit_row(cur, trip["id"])
@@ -6519,14 +6539,7 @@ def apply_early_end(cur, trip, point):
     if row["method"] == "online":
         used = min(extra, saved)  # first cancel any unpaid cash top-up
         extra -= used
-        refund = round(saved - used, 2)
-        if refund > 0:
-            cur.execute(
-                "INSERT INTO trip_fare_refunds (trip_id, payment_intent, amount) "
-                "SELECT %s, payment_intent, %s FROM trip_payments "
-                "WHERE trip_id = %s AND status = 'booked' ORDER BY id DESC LIMIT 1",
-                (trip["id"], refund, trip["id"]),
-            )
+        refund = queue_fare_refund(cur, trip["id"], round(saved - used, 2))
 
     cur.execute(
         """
@@ -6786,7 +6799,8 @@ def driver_trip_complete(conn, uid, trip_code):
         if method == "online":
             entry, amount = "trip", payout - tip - waiting_fee - cash_extra
         else:  # driver already holds the cash, so he owes the commission
-            entry, amount = "fee", -((rider_total or 0) - coins_used - (payout - tip))
+            amount = -((rider_total or 0) - coins_used - (payout - tip))
+            entry = "fee" if amount <= 0 else "trip"
         cur.execute(
             "INSERT INTO wallet_ledger (driver_id, entry_type, amount, trip_id) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
@@ -7873,6 +7887,9 @@ def payment_checkout(conn, uid):
     with conn.cursor() as cur:
         coins = coins_for_fare(cur, uid, chosen["fare"], STRIPE_MIN_INR)
     payable = round(float(chosen["fare"]) - coins, 2)
+    if payable <= 0:
+        conn.rollback()
+        return jsonify({"ok": True, "covered": True})
     session = new_checkout(
         "Vistaride trip",
         payable,
@@ -8746,10 +8763,12 @@ def ride_edit_confirm(conn, uid, trip_code):
             return error("Your ride changed. Please review the fare again.", 409)
 
         moved = haversine_km(row["plat"], row["plng"], *point) if field == "pickup" else 0
-        rearrive = trip["status"] == "arrived" and moved > ARRIVED_SMALL_MOVE_KM
-        if rearrive:
+        rearrive = False
+        if field == "pickup" and trip["status"] == "arrived":
             waiting = waiting_info(cur, trip_code)
-            if waiting["seconds"] >= waiting["free_seconds"]:
+            if waiting["seconds"] < waiting["free_seconds"]:
+                rearrive = True  # restart the free wait at the new pickup
+            elif moved > ARRIVED_SMALL_MOVE_KM:
                 return error("Waiting charges have started, so pickup can only move up to 150 m.", 409)
 
         diff = q["diff"]
@@ -8760,14 +8779,7 @@ def ride_edit_confirm(conn, uid, trip_code):
             else:
                 used = min(extra, -diff)
                 extra -= used
-                refund = round(-diff - used, 2)
-                if refund > 0:
-                    cur.execute(
-                        "INSERT INTO trip_fare_refunds (trip_id, payment_intent, amount) "
-                        "SELECT %s, payment_intent, %s FROM trip_payments "
-                        "WHERE trip_id = %s AND status = 'booked' ORDER BY id DESC LIMIT 1",
-                        (trip["id"], refund, trip["id"]),
-                    )
+                queue_fare_refund(cur, trip["id"], round(-diff - used, 2))
 
         cur.execute(
             f"""
@@ -8782,6 +8794,7 @@ def ride_edit_confirm(conn, uid, trip_code):
             (point[0], point[1], q["address"], q["new_fare"], round(diff / (1 + PRICING_GST_RATE), 2),
              q["distance_km"], q["duration_min"], round(extra, 2), trip["id"]),
         )
+        release_excess_coins(cur, trip["id"])
         if rearrive:
             cur.execute(
                 "UPDATE trips SET status = 'accepted', arrived_at = NULL, "
@@ -9774,7 +9787,7 @@ def create_help_ticket(conn, uid, trip_code, base_subject, turns, action):
 WAITING_DISPUTE_RADIUS_M = int(os.getenv("WAITING_DISPUTE_RADIUS_M") or "100")
 
 
-COIN_MAX_SHARE = float(os.getenv("COIN_MAX_SHARE") or "0.5")
+COIN_MAX_SHARE = float(os.getenv("COIN_MAX_SHARE") or "1.0")
 STRIPE_MIN_INR = 30
 
 
@@ -9804,7 +9817,8 @@ def ensure_coin_schema(cur):
             IF back > 0 THEN
                 INSERT INTO rider_coin_ledger (rider_id, trip_id, entry_type, amount)
                 VALUES (NEW.rider_id, NEW.id, 'redeem_return', back)
-                ON CONFLICT DO NOTHING;
+                ON CONFLICT (trip_id, entry_type)
+                DO UPDATE SET amount = rider_coin_ledger.amount + EXCLUDED.amount;
                 NEW.coins_used := NEW.coins_used - back;
             END IF;
             RETURN NEW;
@@ -9829,8 +9843,12 @@ def lock_coins(cur, rider_id):
 
 def coins_for_fare(cur, rider_id, fare, min_payable=0):
     lock_coins(cur, rider_id)
-    fare = float(fare or 0)
-    usable = min(float(coin_balance(cur, rider_id)), fare * COIN_MAX_SHARE, fare - min_payable)
+    fare = round(float(fare or 0), 2)
+    balance = float(coin_balance(cur, rider_id))
+    limit = round(fare * COIN_MAX_SHARE, 2)
+    if balance >= fare and limit >= fare:
+        return fare  # fully covered, nothing left to pay
+    usable = min(balance, limit, fare - min_payable)
     return max(0, math.floor(usable))
 
 
@@ -9842,6 +9860,27 @@ def redeem_coins(cur, rider_id, trip_id, coins):
         (rider_id, trip_id, -coins),
     )
     cur.execute("UPDATE trips SET coins_used = %s WHERE id = %s", (coins, trip_id))
+
+
+def release_excess_coins(cur, trip_id):
+    """Returns coins that are no longer needed after the fare drops."""
+    cur.execute(
+        "SELECT rider_id, GREATEST(coins_used - GREATEST(COALESCE(rider_total, 0) - waiting_fee, 0), 0) "
+        "FROM trips WHERE id = %s",
+        (trip_id,),
+    )
+    rider_id, back = cur.fetchone()
+    if back <= 0:
+        return
+    lock_coins(cur, rider_id)
+    cur.execute(
+        "INSERT INTO rider_coin_ledger (rider_id, trip_id, entry_type, amount) "
+        "VALUES (%s, %s, 'redeem_return', %s) "
+        "ON CONFLICT (trip_id, entry_type) "
+        "DO UPDATE SET amount = rider_coin_ledger.amount + EXCLUDED.amount",
+        (rider_id, trip_id, back),
+    )
+    cur.execute("UPDATE trips SET coins_used = coins_used - %s WHERE id = %s", (back, trip_id))
 
 
 def coin_info(cur, trip_id):
@@ -10142,6 +10181,7 @@ def rider_history_assist(conn, uid, trip_code):
                                        turns + [{"role": "model", "text": reply}], action)
     return jsonify({"ok": True, "reply": reply, "action": action, "ticket_id": ticket_id,
                     "email": g.session_user.get("email")})
+
 init_db()
 
 if __name__ == "__main__":
